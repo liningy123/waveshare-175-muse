@@ -1,0 +1,29 @@
+# Generic overlay for the Waveshare ESP32-S3-Touch-AMOLED-1.75 (base, 16MB).
+# Apply after the board defaults from the upstream Muse gadget SDK.
+# Live voice calls: tap BOOT to start/hang up, hold for a voice note.
+CONFIG_MUSE_REALTIME_VOICE=y
+# SD music/photo frame off; the printer page mounts the card briefly
+# at boot to read /bambu.txt.
+CONFIG_MUSE_SD175=n
+# Bambu printer page (Home Assistant) + enlarged app partition.
+CONFIG_MUSE_BAMBU175=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_muse_175.csv"
+CONFIG_LV_FONT_MONTSERRAT_48=y
+CONFIG_LV_FONT_MONTSERRAT_40=y
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
+CONFIG_LWIP_TCP_WND_DEFAULT=16384
+CONFIG_LV_USE_LODEPNG=y
+CONFIG_LV_USE_TJPGD=y
+CONFIG_MUSE_WAKEWORD_SENSITIVITY_HIGH=y
+# Local TTS voice-note replies (LingTTS; model/frontend live in the
+# lingtts_model/lingtts_fe data partitions, mmap'd only while speaking).
+CONFIG_MUSE_LINGTTS175=y
+CONFIG_MUSE_HATCH_COMPACT_BUFFERS=y
+CONFIG_MUSE_WAKEWORD_START_TIMEOUT_MS=10000
+CONFIG_MUSE_WAKEWORD_END_SILENCE_MS=2000
+CONFIG_MUSE_REALTIME_VOICE_IDLE_S=120
+# 360-degree continuous rotation + fixed 90/180 modes + shake dizzy.
+CONFIG_MUSE_ROTATE175=y
+CONFIG_LV_USE_FONT_COMPRESSED=y
+# CJK captions: Noto Sans SC Medium 16px 4bpp anti-aliased (SIL OFL 1.1).
+CONFIG_MUSE_CJK_FONT_NOTO=y

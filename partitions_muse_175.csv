@@ -1,0 +1,20 @@
+# Waveshare ESP32-S3-Touch-AMOLED-1.75 (16MB) partition table.
+# LingTTS model/frontend live in their own data partitions (mmap'd by
+# the engine, NO_COPY) instead of the app image: on ESP32-S3 the
+# flash-mapped rodata window eats PSRAM heap capacity byte for byte.
+# watch175 is an optional data partition kept for layout compatibility
+# with existing devices (the open-source watch face needs no assets).
+# nvs/otadata/phy_init offsets match the upstream layout, so pairing
+# and settings in NVS survive reflashing the app.
+nvs,             data, nvs,     0x11000,  0xC000,
+otadata,         data, ota,     0x1D000,  0x2000,
+phy_init,        data, phy,     0x1F000,  0x1000,
+ota_0,           app,  ota_0,   0x20000,  0x580000,
+lingtts_model,   data, 0x40,    0x5A0000, 0x1D0000,
+lingtts_fe,      data, 0x41,    0x770000, 0x90000,
+prod_data,       data, 0x40,    0x820000, 0x1000,
+prod_bak,        data, 0x41,    0x821000, 0x1000,
+apps,            data, littlefs, 0x830000, 2M,
+files,           data, littlefs, 0xA30000, 4M,
+mg_queue,        data, 0x4D,    0xE30000, 0x90000,
+watch175,        data, 0x42,    0xEC0000, 0x140000,
