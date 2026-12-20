@@ -1,0 +1,16 @@
+build*/
+managed_components/
+*.bin
+*.pem
+*.key
+.sdk-token
+backups/
+sdkconfig
+sdkconfig.old
+*ning-local*
+bambu.txt
+*.ttf
+*.otf
+.DS_Store
+__pycache__/
+*.log

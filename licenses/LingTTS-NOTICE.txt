@@ -1,0 +1,16 @@
+LingTTS SDK 0.5.0 third-party notices
+
+liblingtts.a includes esp-nn v1.4.1 (Apache-2.0), with LingTTS modifications;
+components/lingtts/licenses/esp-nn-LICENSE.txt.
+https://github.com/espressif/esp-nn
+KISS FFT, Copyright (c) 2003-2010 Mark Borgerding (BSD-3-Clause);
+components/lingtts/licenses/kissfft-LICENSE.txt. https://github.com/mborgerding/kissfft
+CMU Flite LTS, Alan W Black / Carnegie Mellon University;
+components/lingtts/licenses/flite-COPYING.txt. Converted table layout and standalone interpreter,
+2026-11-26; AX mapped to AH with stress retained. https://github.com/festvox/flite
+
+CMUdict-derived English lexicon data is distributed in the independent English
+resource package, whose CMUDICT-LICENSE.txt and attribution must accompany it.
+No English lexicon resource is included in this default Chinese package.
+
+Chinese dictionary data: see assets/NOTICE and assets/licenses/chinese-dictionary-MIT.txt.
