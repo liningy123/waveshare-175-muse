@@ -1208,6 +1208,7 @@ static bool hatch_reply(bool *delivered, const char *opening, bool note)
 {
     (void)note;   /* (read only with live calls) */
     muse_wakeword_set_playback(true);   /* never trigger on Muse's own voice */
+    (void)muse_state_take_push_ack();   /* 1.03: a tap before this reply never cuts it */
     atomic_store(&s_reply_waiting, false);
     muse_state_set_progress(0);   /* the recording's progress must not carry into the reply (#334) */
     muse_state_set_mode(MUSE_MODE_THINKING);
@@ -1287,6 +1288,19 @@ static bool hatch_reply(bool *delivered, const char *opening, bool note)
             muse_wakeword_set_playback(false);
             return true;
         }
+        if (muse_state_take_push_ack()) {
+            /* 1.03: push card tapped -- this reply is the push's own.
+             * End now: caption + spinner clear, back to Ready, no
+             * settle/cap wait. Not an interruption (no new note). */
+            ESP_LOGI(TAG, "1.08 push ack: reply turn ended by card tap -> Ready");
+            atomic_store(&s_reply_waiting, false);
+            muse_hatch_turn_cancel();
+            muse_state_set_progress(0);
+            muse_state_set_level(0);
+            muse_wakeword_set_playback(false);
+            go_idle("");
+            return false;
+        }
 #if CONFIG_MUSE_REALTIME_VOICE
         if (s_call_kept && (!note || *delivered)) {   /* a call asked for: the reply stops for it, as for a press (the
                                                        * voice loop starts it), once any note is with Muse */
@@ -1365,12 +1379,20 @@ static bool hatch_reply(bool *delivered, const char *opening, bool note)
         return false;
     }
     if (!played) {
-        /* No speech (TTS unavailable): leave the reply text up for a moment. */
-        vTaskDelay(pdMS_TO_TICKS(2500));
+        /* No speech (TTS unavailable): leave the reply text up for a moment,
+         * unless the push card tap already acknowledged it (1.03). */
+        for (int elapsed = 0; elapsed < 2500 && !muse_state_take_push_ack();
+             elapsed += REPLY_COMPLETE_POLL_MS) {
+            vTaskDelay(pdMS_TO_TICKS(REPLY_COMPLETE_POLL_MS));
+        }
     } else {
         /* Keep the final caption and full ring visible long enough to register.
          * A new press still interrupts immediately and starts the next note. */
         for (int elapsed = 0; elapsed < REPLY_COMPLETE_HOLD_MS; elapsed += REPLY_COMPLETE_POLL_MS) {
+            if (muse_state_take_push_ack()) {
+                ESP_LOGI(TAG, "1.08 push ack: completed reply acknowledged -> Ready");
+                break;
+            }
             if (got_event(MUSE_PTT_DOWN)) {
                 ESP_LOGI(TAG, "reply interrupted after completion");
                 atomic_store(&s_reply_waiting, false);

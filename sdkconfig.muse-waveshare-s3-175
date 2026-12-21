@@ -27,3 +27,9 @@ CONFIG_MUSE_ROTATE175=y
 CONFIG_LV_USE_FONT_COMPRESSED=y
 # CJK captions: Noto Sans SC Medium 16px 4bpp anti-aliased (SIL OFL 1.1).
 CONFIG_MUSE_CJK_FONT_NOTO=y
+# Touch follow: LVGL refresh/indev read 8ms on this board; the TE present
+# scheduler still paces the panel.
+CONFIG_LV_DEF_REFR_PERIOD=8
+# App task stacks in PSRAM (TTS worker stack stays internal RAM);
+# recovers internal RAM for Wi-Fi/tunnel DMA.
+CONFIG_MUSE_STACKS_IN_PSRAM=y

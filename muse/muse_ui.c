@@ -121,6 +121,7 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #endif
 #if CONFIG_MUSE_ROTATE175
 #include "muse_rotate175.h"
+#include "boards/muse_lcd_bands.h"   /* v61 present horizon for finger extrapolation */
 #endif
 #include "muse_vol_show.h"
 #include "muse_ring_clip.h"
@@ -220,6 +221,7 @@ static lv_obj_t *s_face;
  * overlay pulled down from the top edge, over whichever of the two
  * pages is showing, and pushed back up by its bottom handle. */
 static bool s_settings_open;
+static volatile int64_t s_present_anim_until_us;   /* v61: a snap/slide animation owns the screen until then */
 /* v17: phone-like paging is a custom drag (on_page_drag below), not
  * the tileview's native scroll: native scroll + snap + the dynamic
  * SCROLLABLE toggling never followed the finger (ning's IMG_7151
@@ -493,6 +495,18 @@ static bool s_notify_pending_show;
 static bool s_notify_pending_hide;
 static bool s_notify_active;
 #endif
+/* 1.03: while the push card is up it is the one showing of the push
+ * text -- the same text as a caption underneath (plus the spinning
+ * ring) was the concurrent-redraw mosaic ning filmed. Caption labels
+ * stay hidden and the ring does not spin under the card. */
+static bool notify_card_active(void)
+{
+#if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_BAMBU175
+    return s_notify_active;
+#else
+    return false;
+#endif
+}
 /* Setting a set-up gadget up again on a touch board: the code line becomes
  * the prompt's Confirm control (a tap elsewhere does nothing; the back gesture
  * or the phone dismisses the prompt). An update's confirm prompt takes the same
@@ -850,6 +864,8 @@ static void settings_overlay_open(void)
          * whose last ~350 px landed in ~250 ms -- the whoosh ning
          * felt as a trigger, not a follow). Same timing to close. */
         lv_anim_set_duration(&anim, 140 + (-y) * 220 / (s_h > 0 ? s_h : 466));
+        s_present_anim_until_us = esp_timer_get_time() +
+            (140 + (-y) * 220 / (s_h > 0 ? s_h : 466) + 60) * 1000;
         lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
         lv_anim_start(&anim);
     }
@@ -882,6 +898,8 @@ static void settings_overlay_close(bool animate)
         int y = lv_obj_get_y(s_settings);
         lv_anim_set_values(&anim, y, -s_h);
         lv_anim_set_duration(&anim, 140 + (y + s_h) * 220 / (s_h > 0 ? s_h : 466));
+        s_present_anim_until_us = esp_timer_get_time() +
+            (140 + (y + s_h) * 220 / (s_h > 0 ? s_h : 466) + 60) * 1000;
         lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
         lv_anim_set_completed_cb(&anim, settings_overlay_hidden);
         lv_anim_start(&anim);
@@ -997,7 +1015,7 @@ static void drag_move(lv_point_t *point)
     }
     int dx = point->x - s_drag_start.x, dy = point->y - s_drag_start.y;
     if (!s_drag_claimed) {
-        if (abs(dx) < 14 || abs(dx) < abs(dy)) return;
+        if (abs(dx) < 10 || abs(dx) < abs(dy)) return;   /* 1.01: claim sooner, less dead travel */
         s_drag_claimed = true;   /* locked horizontal for this touch */
         finish_volume_swipe();
         s_drag_start = *point;   /* no jump: drag from the claim point */
@@ -1015,7 +1033,14 @@ static void drag_move(lv_point_t *point)
         s_drag_last_ms = now;
     }
     int lo = lv_obj_get_x(s_face), hi = lv_obj_get_x(s_printer);
-    int x = s_drag_start_scroll - (point->x - s_drag_start.x);
+    /* v61: sample the finger at the expected present moment, not
+     * now, so waiting for the TE window does not add lag. Capped:
+     * a stopped finger's velocity decays on the tick, and 20 px
+     * bounds any overshoot. */
+    int ahead = (int)(s_drag_vel * (float)muse_lcd_bands_present_horizon_us() / 1000.0f);
+    if (ahead > 20) ahead = 20;
+    if (ahead < -20) ahead = -20;
+    int x = s_drag_start_scroll - (point->x + ahead - s_drag_start.x);
     if (x < lo) x = lo;
     if (x > hi) x = hi;
     lv_obj_scroll_to_x(s_tv, x, LV_ANIM_OFF);   /* 1:1 with the finger */
@@ -1045,6 +1070,8 @@ static void drag_release(void)
             lv_anim_set_exec_cb(&anim, drag_scroll_to);
             lv_anim_set_values(&anim, x, target);
             lv_anim_set_duration(&anim, 120 + dist * 180 / (hi - lo > 0 ? hi - lo : 466));
+            s_present_anim_until_us = esp_timer_get_time() +
+                (120 + dist * 180 / (hi - lo > 0 ? hi - lo : 466) + 60) * 1000;
             lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
             lv_anim_set_completed_cb(&anim, drag_snap_done);
             lv_anim_start(&anim);
@@ -1244,7 +1271,12 @@ static void settings_drag_tick(void)
         s_setdrag_last_y = point.y;
         s_setdrag_last_ms = now;
     }
-    int y = s_setdrag_base_y + (point.y - s_setdrag_claim_y);
+    /* v61: finger position extrapolated to the expected present
+     * moment (see drag_move), capped at 20 px. */
+    int ahead = (int)(s_setdrag_vel * (float)muse_lcd_bands_present_horizon_us() / 1000.0f);
+    if (ahead > 20) ahead = 20;
+    if (ahead < -20) ahead = -20;
+    int y = s_setdrag_base_y + (point.y + ahead - s_setdrag_claim_y);
     if (y < -s_h) y = -s_h;
     if (y > 0) y = 0;
     if (y != lv_obj_get_y(s_settings)) {
@@ -1716,6 +1748,9 @@ static void build_button_icons(lv_obj_t *face)
 {
     if (muse_board->rim_controls) return;   /* dedicated rim hints below */
     const muse_button_hint_t *t = &muse_board->talk_hint, *a = &muse_board->aux_hint;
+    /* 1.01 (ning): this mic is the Boot/talk key icon again -- v61
+     * moved it into the status row as the Hey Muse icon and the Boot
+     * key lost its marker. The status row gets its own listen mic. */
     s_mic_icon = make_mic(face, s_tall ? 24 : s_small ? 12 : 26);
     lv_obj_align(s_mic_icon, t->align, t->x, t->y);
     set_mic_color(COLOR_DIM);
@@ -1798,7 +1833,14 @@ static const lv_font_t *caption_font(void)
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
     static lv_font_t font;
     if (!font.get_glyph_dsc) {
+#if CONFIG_MUSE_CJK_FONT_MISANS
+        /* 1.01 (ning): dialogue subtitles larger -- Montserrat 20 base
+         * on MiSans 20's line, not unscii-16 with 20 px CJK glyphs
+         * squeezed into a 16 px line. */
+        font = lv_font_montserrat_20;
+#else
         font = lv_font_unscii_16;
+#endif
 #if CONFIG_MUSE_EMOJI
         font.fallback = &muse_font_emoji_16;
 #endif
@@ -3056,6 +3098,27 @@ static void build_screen(void)
     s_status_row = status;
 #endif
     s_mute_icon = muse_board->audio_init && !s_home ? make_label(status, &lv_font_montserrat_14, COLOR_DIM) : NULL;
+#if CONFIG_MUSE_ROTATE175
+    /* 1.01 (ning): Wi-Fi left, battery right -- their original sides
+     * (v61 swapped them flanking its centred mic). The Hey Muse
+     * listen mic is its own icon between them, hidden while the
+     * wake word is off: two icons centred as a pair then, three
+     * evenly spaced (the row's 8 px gaps, all 20 px tall) while
+     * Hey Muse is on. Its colour carries the listening state
+     * (update_status). The Boot/talk mic stays on its key. */
+    s_wifi_icon = muse_wifi_icon_create(status);   /* v28: coloured, battery-sized */
+    if (!s_wifi_icon) s_wifi_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    s_listen_icon = make_mic(status, 20);
+    lv_obj_add_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN);
+    color_mic(s_listen_icon, COLOR_DIM);
+#endif
+    s_battery_icon = muse_battery_icon_create(status);   /* v24 */
+    if (!s_battery_icon) {
+        s_power_lbl = make_label(status, &lv_font_unscii_8, COLOR_DIM);
+    }
+    s_ble_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
+#else
     s_wifi_icon = muse_wifi_icon_create(status);   /* v28: coloured, battery-sized */
     if (!s_wifi_icon) s_wifi_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
     s_ble_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
@@ -3068,6 +3131,7 @@ static void build_screen(void)
     if (!s_battery_icon) {
         s_power_lbl = make_label(status, &lv_font_unscii_8, COLOR_DIM);
     }
+#endif
     lv_obj_set_flag(status, LV_OBJ_FLAG_HIDDEN, s_home);   /* the home's battery stands in */
 
     /* The compact layout leaves the state to the avatar and the caption,
@@ -3411,6 +3475,17 @@ static void on_image_clicked(lv_event_t *e)
 }
 
 #if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_BAMBU175
+/* 1.03: the card just went away -- force one whole-frame redraw so no
+ * mosaic/ghost of card + caption survives, and make the caption label
+ * re-read its text (a still-valid normal caption comes back; an acked
+ * push caption was cleared in the session and stays gone). LVGL task. */
+static void notify_gone_redraw(void)
+{
+    s_caption_version ^= 0x80000000u;
+    lv_obj_invalidate(lv_screen_active());
+    lv_obj_invalidate(lv_layer_top());
+}
+
 static void on_notify_clicked(lv_event_t *e)
 {
     (void)e;
@@ -3419,6 +3494,7 @@ static void on_notify_clicked(lv_event_t *e)
 #endif
     if (!s_image_mutex) return;
     xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+    bool was_active = s_notify_active;
     s_notify_active = false;
     s_notify_expire_us = 0;
     s_notify_pending_show = false;
@@ -3427,6 +3503,19 @@ static void on_notify_clicked(lv_event_t *e)
         lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
     }
     xSemaphoreGive(s_image_mutex);
+    if (!was_active) {
+        return;   /* PRESSED already acked; the CLICKED after it is not a second tap */
+    }
+    notify_gone_redraw();
+#if CONFIG_MUSE_BAMBU175
+    /* 1.03: tap = acknowledged, all four layers at once (held row,
+     * push turn, caption, BUSY presence -> Ready). 1.02 cancelled
+     * only a non-own turn, so ning's long-press test path -- his own
+     * turn -- kept caption + spinner for minutes. The session knows
+     * which turn is the push's and leaves a newer dialogue and any
+     * Options/approval question alone. */
+    muse_hatch_push_ack();
+#endif
 }
 
 static void notify_sync(void)
@@ -3438,9 +3527,11 @@ static void notify_sync(void)
         atomic_store(&s_alert_on, false);
 #endif
         s_notify_pending_hide = false;
+        bool was_active = s_notify_active;
         s_notify_active = false;
         s_notify_expire_us = 0;
         lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+        if (was_active) notify_gone_redraw();
     }
     if (s_notify_pending_show) {
         s_notify_pending_show = false;
@@ -3452,9 +3543,23 @@ static void notify_sync(void)
          * screen must not stay buried under the dark cover. */
         lv_obj_remove_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(s_notify_card);
+        /* 1.03: no same-text caption under the card (mosaic source). */
+        if (s_caption_lbl) lv_obj_add_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
+        if (s_reply_lbl) lv_obj_add_flag(s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
         muse_state_set_asleep(false);
         muse_state_poke();
     }
+    bool expired = false;
+#if CONFIG_MUSE_BAMBU175 && CONFIG_MUSE_LINGTTS175
+    /* 1.08: a long push (>30 s of speech) was cut off by its own
+     * card expiry ack. While local TTS is still speaking the push,
+     * roll the expiry forward; it expires 5 s after speech ends. */
+    if (s_notify_active && s_notify_expire_us > 0 &&
+        esp_timer_get_time() >= s_notify_expire_us &&
+        muse_lingtts175_speaking()) {
+        s_notify_expire_us = esp_timer_get_time() + 5000000LL;
+    }
+#endif
     if (s_notify_active && s_notify_expire_us > 0 && esp_timer_get_time() >= s_notify_expire_us) {
 #if CONFIG_MUSE_BAMBU175
         atomic_store(&s_alert_on, false);
@@ -3462,8 +3567,21 @@ static void notify_sync(void)
         s_notify_active = false;
         s_notify_expire_us = 0;
         lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+        notify_gone_redraw();   /* 1.03: whole frame, no ghost; caption may return */
+        expired = true;
     }
     xSemaphoreGive(s_image_mutex);
+#if CONFIG_MUSE_BAMBU175
+    /* 1.06: auto-expire must clear the same four layers as a tap.
+     * 1.03 only acked on tap, so an untouched card vanished but the
+     * caption + pink spinner stayed until the TTS/turn ended or the
+     * 180 s watchdog fired (~3 min, nothing tappable). Ack after
+     * releasing the mutex: it posts to the session and stops TTS. */
+    if (expired) {
+        ESP_LOGI(TAG, "1.08 push card expired untouched -> ack (same clear as tap)");
+        muse_hatch_push_ack();
+    }
+#endif
 }
 #endif
 
@@ -3858,6 +3976,12 @@ static bool s_yield_settled = true;
 
 static void rotate175_ui_sync(void)
 {
+#if CONFIG_MUSE_BAMBU175
+    /* 1.06: under the screen-off clock the status row/icons are not
+     * visible; syncing them only invalidates partials, which at
+     * phi!=0 force whole-frame redraws fighting the rotcache. */
+    if (muse_ui_clock175_showing()) return;
+#endif
     static int32_t last_phi;
     static int last_status_h = -1, last_state_h = -1;
     static bool synced;
@@ -3898,10 +4022,13 @@ static void rotate175_ui_sync(void)
     float phi = icon_phi_q * (float)M_PI / 180.0f;
     float c = cosf(phi), sn = sinf(phi);
 
-    /* Power + Boot/talk: counter-orbit to stay on their physical
-     * keys; the glyphs turn with the picture. */
+    /* Boot/talk and power: counter-orbit to stay on their physical
+     * keys; the glyphs turn with the picture. 1.01: the Boot mic is
+     * back on its key (v61 had moved it into the status row). */
     const muse_button_hint_t *t = &muse_board->talk_hint, *a = &muse_board->aux_hint;
-    rot_apply(0, s_mic_icon, t->x * c + t->y * sn, -t->x * sn + t->y * c);
+    if (t->align != LV_ALIGN_DEFAULT) {
+        rot_apply(0, s_mic_icon, t->x * c + t->y * sn, -t->x * sn + t->y * c);
+    }
     if (a->align != LV_ALIGN_DEFAULT) {
         rot_apply(1, s_aux_icon, a->x * c + a->y * sn, -a->x * sn + a->y * c);
     }
@@ -3938,7 +4065,8 @@ static void rotate175_ui_sync(void)
     float state_by = (muse_board->rim_controls ? 64 : s_small ? 22 : 58 + s_dy)
                      + (state_h > 0 ? state_h : 24) / 2.0f - s_h / 2.0f;
     const float icon_ang[3] = {
-        atan2f((float)t->y, (float)t->x) * 180.0f / (float)M_PI,
+        t->align == LV_ALIGN_DEFAULT ? 1e9f
+            : atan2f((float)t->y, (float)t->x) * 180.0f / (float)M_PI,
         a->align == LV_ALIGN_DEFAULT ? 1e9f
             : atan2f((float)a->y, (float)a->x) * 180.0f / (float)M_PI,
         atan2f((float)SPEAKER_HOME_Y, (float)SPEAKER_HOME_X) * 180.0f / (float)M_PI,
@@ -4182,7 +4310,11 @@ static void build_overlays(void)
     lv_obj_set_width(s_notify_title, lv_pct(100));
     lv_label_set_long_mode(s_notify_title, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_remove_flag(s_notify_title, LV_OBJ_FLAG_CLICKABLE);
+#if CONFIG_MUSE_BAMBU175
+    lv_label_set_text(s_notify_title, "Muse \xe9\x80\x9a\xe7\x9f\xa5");   /* Muse notification */
+#else
     lv_label_set_text(s_notify_title, "MUSE NOTIFICATION");
+#endif
 
 #if CONFIG_MUSE_BAMBU175
     /* caption_font carries the 16 px CJK fallback; Montserrat has none. */
@@ -4211,9 +4343,21 @@ static void build_overlays(void)
 #endif
 
 #if CONFIG_MUSE_HATCH
-    /* Answers go out through the voice task, which display-only boards don't run. */
-    if (muse_board->touch && (muse_board->audio_init || muse_board->mic_init))
-        muse_options_ui_start(s_w, s_h, muse_board->round, caption_font());
+    /* Answers go out through the voice task, which display-only boards don't run.
+     * v62: the collapsed "Options" button goes one line below the state word
+     * (same top/font arithmetic as s_state_lbl above), not in its slot: while
+     * an approval waits, "Needs approval" and a collapsed "Options" are on
+     * screen together and used to draw centred over each other. The status
+     * row above does not move. The home keeps its
+     * legacy slot; its state line has its own geometry (muse_home.c). */
+    if (muse_board->touch && (muse_board->audio_init || muse_board->mic_init)) {
+        int state_top = muse_board->rim_controls ? 64 : s_small ? 22 : 58 + s_dy;
+        int state_line = lv_font_get_line_height(muse_board->rim_controls ? &lv_font_unscii_16
+                                                 : s_small ? &lv_font_unscii_8
+                                                           : &lv_font_montserrat_20);
+        int open_y = s_home ? (s_h > 300 ? 54 : 22) : state_top + state_line + 6;
+        muse_options_ui_start(s_w, s_h, muse_board->round, caption_font(), open_y);
+    }
 #endif
 
     /* The passcode lock's screens on the v1.0 home: on the top layer
@@ -4344,6 +4488,22 @@ bool muse_ui_settings_open(void)
 {
 #if CONFIG_MUSE_BAMBU175
     return s_settings_open;
+#else
+    return false;
+#endif
+}
+
+/* v61: a moving picture (pull-down, page drag, snap animation,
+ * Settings up with its list scroll, push/alert image, volume
+ * swipe) presents as one whole frame through the TE scheduler:
+ * partial bands in these contexts merge into a single present
+ * frame in queue_band, so no band seam can land in two refreshes. */
+bool muse_ui_present_whole_frame(void)
+{
+#if CONFIG_MUSE_BAMBU175
+    return s_setdrag_claimed || s_drag_claimed || s_settings_open ||
+           atomic_load(&s_alert_on) || s_image_dsc.data != NULL ||
+           s_volume_swiping || esp_timer_get_time() < s_present_anim_until_us;
 #else
     return false;
 #endif
@@ -4693,6 +4853,27 @@ static bool clock_stamp_system(const char *src)
     ESP_LOGI(TAG, "clock175: clock set from %s (UTC+8)", src);
     return true;
 }
+/* 1.06: periodic re-sync. clock_stamp_system() above is one-shot
+ * (already stamped -> return), and the weather path only corrected
+ * >180 s, so a clock running 2-3 min fast (light-sleep RTC drift
+ * after unplugging) was never pulled back. The force variant
+ * compares against the system clock and re-stamps on >2 s drift. */
+static bool clock_stamp_system_force(const char *src)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    if (tv.tv_sec <= 1700000000) return false;
+    int64_t sys_ms = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    int64_t have_ms;
+    int16_t off;
+    uint8_t fl;
+    muse_clock_get(&have_ms, &off, &fl);
+    if (have_ms != INT64_MIN && llabs(sys_ms - have_ms) <= 2000) return true;
+    muse_clock_set(sys_ms, true, 480, true, 1, true);
+    ESP_LOGI(TAG, "clock175: clock re-synced from %s (drift %lld ms)",
+             src, have_ms == INT64_MIN ? 0LL : (long long)(sys_ms - have_ms));
+    return true;
+}
 static bool clock_sntp_try(void)
 {
     if (clock_stamp_system("system SNTP")) return true;
@@ -4717,6 +4898,21 @@ static bool clock_sntp_try(void)
     esp_err_t w = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(8000));
     ESP_LOGI(TAG, "clock175: SNTP wait %s", esp_err_to_name(w));
     return clock_stamp_system("SNTP");
+}
+
+/* 1.06: re-run SNTP even when already stamped (periodic re-sync). */
+static bool clock_sntp_resync(void)
+{
+    if (esp_sntp_enabled()) {
+        esp_sntp_setservername(0, "ntp.aliyun.com");
+        esp_sntp_restart();
+    } else {
+        esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+        if (esp_netif_sntp_init(&cfg) != ESP_OK) return false;
+    }
+    esp_err_t w = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(8000));
+    ESP_LOGI(TAG, "clock175: SNTP re-sync wait %s", esp_err_to_name(w));
+    return w == ESP_OK && clock_stamp_system_force("SNTP re-sync");
 }
 
 /* Plain HTTP HEAD, parse the Date header. Raw socket, ~1 KB, no
@@ -4834,7 +5030,7 @@ static bool clock175_fetch(void)
         int16_t off;
         uint8_t fl;
         muse_clock_get(&have_ms, &off, &fl);
-        if (have_ms == INT64_MIN || llabs(unix_s * 1000 - have_ms) > 180000) {
+        if (have_ms == INT64_MIN || llabs(unix_s * 1000 - have_ms) > 2000) {
             muse_clock_set(unix_s * 1000, true, 480, true, 1, true);
             ESP_LOGI(TAG, "clock175: clock set from HTTPS Date (UTC+8)");
         }
@@ -4876,6 +5072,7 @@ static void clock175_net_task(void *arg)
 {
     (void)arg;
     int64_t last_ok_us = 0;
+    int64_t last_sync_us = 0;   /* 1.06: periodic clock re-sync */
     for (;;) {
         struct tm tm0;
         vTaskDelay(pdMS_TO_TICKS(muse_clock_local(&tm0) ? 20000 : 5000));
@@ -4885,10 +5082,28 @@ static void clock175_net_task(void *arg)
         struct tm tm;
         bool time_ok = muse_clock_local(&tm);
         bool wx_stale = !last_ok_us || now - last_ok_us > 30LL * 60 * 1000000;
-        if (time_ok && !wx_stale) continue;
+        /* 1.06: every 10 min re-sync the clock even when already
+         * stamped (drift after unplugged light sleep ran 2-3 min
+         * fast and nothing ever corrected it). Wake after a long
+         * dark nap lands here too, since last_sync_us is then old. */
+        if (time_ok && !last_sync_us) last_sync_us = now;
+        bool sync_due = time_ok && last_sync_us &&
+                        now - last_sync_us > 10LL * 60 * 1000000;
+        if (time_ok && !wx_stale && !sync_due) continue;
         muse_wifi_status_t w;
         muse_wifi_status(&w);
         if (w.state != MUSE_WIFI_CONNECTED) continue;
+        if (sync_due) {
+            /* SNTP first, then the cheap LAN HA Date, then public
+             * HTTP Date; each stamps only on >2 s drift (HTTP Date
+             * paths stamp unconditionally, second precision). */
+            bool ok = clock_sntp_resync() || clock_ha_date_try() ||
+                      clock_http_date_try("www.baidu.com", "80");
+            last_sync_us = ok ? esp_timer_get_time()
+                              : esp_timer_get_time() - 9LL * 60 * 1000000;
+            ESP_LOGI(TAG, "clock175: periodic re-sync %s", ok ? "ok" : "failed, retry in ~1 min");
+            if (!wx_stale) continue;
+        }
         if (!time_ok && clock_sntp_try()) {
             time_ok = muse_clock_local(&tm);
             if (time_ok && !wx_stale) continue;
@@ -4930,7 +5145,12 @@ static void clock175_start(void)
     static bool started;
     if (started) return;
     started = true;
+    #if CONFIG_MUSE_BAMBU175
+    xTaskCreatePinnedToCoreWithCaps(clock175_net_task, "clock175", 10240, NULL, 2, NULL, 0,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);   /* 1.02: +10K internal */
+#else
     xTaskCreatePinnedToCore(clock175_net_task, "clock175", 10240, NULL, 2, NULL, 0);
+#endif
 }
 #endif /* CONFIG_MUSE_BAMBU175 */
 
@@ -4958,8 +5178,16 @@ static bool update_sleep(void)
         } else if (!s_clock_unplugged_since_us) {
             s_clock_unplugged_since_us = clock_now_us;
         }
+        /* 1.06: stage two (clock -> true dark) follows the same sleep
+         * setting as stage one (Muse face -> clock): 30 s setting =
+         * 30 s to the clock, then 30 s more to fully dark (burn-in).
+         * Never (0) keeps a 300 s cap so a manual sleep still ends
+         * dark; plugged + Plugged-clock on never expires (above). */
+        int clock_after_s = muse_settings_sleep_s();
+        if (clock_after_s <= 0) clock_after_s = 300;
         if (s_clock_unplugged_since_us &&
-            clock_now_us - s_clock_unplugged_since_us > 300LL * 1000000)
+            clock_now_us - s_clock_unplugged_since_us >
+                (int64_t)clock_after_s * 1000000)
             s_clock_expired = true;
     }
     bool want_clock = asleep && muse_ui_clock175_enabled() && s_clock &&
@@ -5300,8 +5528,13 @@ static void update_chrome(float now)
      * (Muse talking, a button turn, the runner stopped). */
     int listen = !muse_wakeword_enabled() ? 0 : muse_wakeword_listening() ? 2 : 1;
     if (listen != s_shown_listen) {
-        lv_obj_set_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN, listen == 0);
-        color_mic(s_listen_icon, listen == 2 ? COLOR_ACCENT : COLOR_DIM);
+        if (s_listen_icon) {
+            /* 1.01: hidden while Hey Muse is off, so the status row
+             * re-centres Wi-Fi/battery as a pair; shown between them
+             * while it is on (dim paused, accent listening). */
+            lv_obj_set_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN, listen == 0);
+            color_mic(s_listen_icon, listen == 2 ? COLOR_ACCENT : COLOR_DIM);
+        }
         s_shown_listen = listen;
     }
 #endif
@@ -5737,7 +5970,11 @@ static void update_status(muse_mode_t mode, float now)
         } else if (s_bar) {
             muse_theme_set_style_bg_color(s_bar, lv_color_hex(accent), 0);
         }
+        #if CONFIG_MUSE_ROTATE175 && CONFIG_MUSE_WAKEWORD_ENABLE
+        set_mic_color(mode == MUSE_MODE_LISTENING || muse_wakeword_listening() ? accent : COLOR_DIM);
+#else
         set_mic_color(mode == MUSE_MODE_LISTENING ? accent : COLOR_DIM);   /* legacy face icon */
+#endif
         s_shown_state = (int)mode;
         s_shown_status_accent = accent;
         s_shown_lit = -1;
@@ -5754,13 +5991,15 @@ static void update_status(muse_mode_t mode, float now)
     } else if (presence == MUSE_PRESENCE_APPROVAL) {
         ring = RING_RANGE;
     }
-    if (s_ring && spin) {
+    if (s_ring && spin && !notify_card_active()) {
         /* Move the indicator rather than rotate the arc: a rotation redraws
-         * the whole ring, and with it the whole screen. */
+         * the whole ring, and with it the whole screen. 1.03: frozen under
+         * the push card -- its per-frame redraw under the card text was
+         * part of the mosaic; the card itself says Muse wants ning. */
         int start = (int)(now * 300.0f) % 360;
         lv_arc_set_angles(s_ring, start, start + ring * 360 / RING_RANGE);
         s_ring_value = -1;
-    } else if (s_ring) {
+    } else if (s_ring && !notify_card_active()) {
         if (s_ring_value < 0) {
             lv_arc_set_bg_start_angle(s_ring, 0);   /* unchanged, but puts the value's angles back */
         }
@@ -5898,7 +6137,9 @@ static void update_status(muse_mode_t mode, float now)
             move_muse(s_canvas_px, s_muse_up ? LONG_MUSE_TOP + s_canvas_px / 2 - s_h / 2 : s_big_y);
         }
         /* The home shows captions in its state line (muse_home.c). */
-        lv_obj_set_flag(lbl, LV_OBJ_FLAG_HIDDEN, !shown[0] || (s_home && lbl == s_caption_lbl));
+        /* 1.03: card up = caption suppressed (same push text, one showing). */
+        lv_obj_set_flag(lbl, LV_OBJ_FLAG_HIDDEN,
+                        !shown[0] || notify_card_active() || (s_home && lbl == s_caption_lbl));
         if (s_reply_lbl) {
             lv_obj_add_flag(answer >= 0 ? s_caption_lbl : s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
         }
@@ -6249,7 +6490,15 @@ static void frame_tick_body(void)
 #endif
         static int64_t s_call_draw_us;
         int64_t now_us = esp_timer_get_time();
-        if (mode == s_last_mode && now_us - s_call_draw_us < 250000) {
+        /* 1.08: local TTS at 10 fps (was 4) so the character keeps
+         * moving while speaking; the worker now yields duty-cycle
+         * (muse_lingtts175.c) so synthesis is not starved. Calls
+         * keep 4 fps (hiss). Captions tick every frame even when
+         * the avatar draw is throttled -- before, update_status sat
+         * after this return and captions were 4 fps too. */
+        int64_t draw_gap_us = muse_voice_in_call() ? 250000 : 100000;
+        if (mode == s_last_mode && now_us - s_call_draw_us < draw_gap_us) {
+            update_status(mode, now);
             return;
         }
         s_call_draw_us = now_us;

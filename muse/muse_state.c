@@ -55,8 +55,10 @@ static volatile int64_t s_hint_until_us;   /* hint caption expiry; 0 = none pend
 static muse_presence_t s_presence;   /* Muse's own status (s_lock) */
 static char s_presence_text[MUSE_PRESENCE_TEXT_MAX];
 static uint32_t s_presence_version;
+static int64_t s_presence_at_us;   /* 1.02: last set, for the BUSY watchdog (s_lock) */
 static bool s_approval_woke;   /* the screen woke for the approval pending (s_lock) */
-static volatile bool s_presence_shown;   /* the face shows the status (muse_state_show_presence) */
+static volatile bool s_presence_shown;
+static volatile bool s_push_ack;   /* 1.03: muse_state_request_push_ack */   /* the face shows the status (muse_state_show_presence) */
 static SemaphoreHandle_t s_format_lock;
 static EventGroupHandle_t s_wake;
 static volatile int s_page_cols = 16, s_page_lines = 2;
@@ -232,6 +234,7 @@ void muse_state_set_presence(muse_presence_t presence, const char *text)
     muse_text_to_label(label, sizeof(label));   /* the state label's font: no emoji, stand-ins for curly quotes */
 
     portENTER_CRITICAL(&s_lock);
+    s_presence_at_us = esp_timer_get_time();
     /* Wakes once per approval: a reconnect's bootstrap repeating one still
      * pending (UNKNOWN between them) doesn't count as a new one. */
     bool approval = presence == MUSE_PRESENCE_APPROVAL && !s_approval_woke;
@@ -254,6 +257,37 @@ void muse_state_set_presence(muse_presence_t presence, const char *text)
     }
 }
 
+bool muse_state_clear_busy_presence(void)
+{
+    bool cleared = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_presence == MUSE_PRESENCE_BUSY) {
+        s_presence = MUSE_PRESENCE_IDLE;
+        s_presence_text[0] = '\0';
+        s_presence_at_us = esp_timer_get_time();
+        s_presence_version++;
+        cleared = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (cleared) {
+        ESP_LOGI(TAG, "1.08 push ack: presence BUSY->IDLE presence=%d (Ready, no watchdog wait)",
+                 (int)MUSE_PRESENCE_IDLE);
+    }
+    return cleared;
+}
+
+void muse_state_request_push_ack(void)
+{
+    s_push_ack = true;
+}
+
+bool muse_state_take_push_ack(void)
+{
+    bool ack = s_push_ack;
+    s_push_ack = false;
+    return ack;
+}
+
 void muse_state_show_presence(bool shown)
 {
     s_presence_shown = shown;
@@ -263,6 +297,22 @@ bool muse_state_presence(muse_presence_t *presence, char *text, size_t text_len,
 {
     bool changed = false;
     portENTER_CRITICAL(&s_lock);
+    /* 1.02 watchdog, 1.03 narrowed: a missed terminal agent.status left
+     * the spinner + stale activity text up forever (presence had no
+     * expiry). BUSY refreshes on every status event, so 180 s of silence
+     * means the terminal event was lost: fall back to Ready, logged.
+     * APPROVAL is a real pending question (Options / Needs approval):
+     * it never expires here. Normal paths (terminal status, push ack)
+     * must not depend on this watchdog. */
+    if (s_presence == MUSE_PRESENCE_BUSY && s_presence_at_us &&
+        esp_timer_get_time() - s_presence_at_us > 180LL * 1000000LL) {
+        s_presence = MUSE_PRESENCE_UNKNOWN;
+        s_presence_text[0] = '\0';
+        s_presence_version++;
+        changed = true;   /* reused as the watchdog-fired flag for the log below */
+    }
+    bool watchdog = changed;
+    changed = false;
     if (*version != s_presence_version) {
         *presence = s_presence;
         strlcpy(text, s_presence_text, text_len);
@@ -270,6 +320,9 @@ bool muse_state_presence(muse_presence_t *presence, char *text, size_t text_len,
         changed = true;
     }
     portEXIT_CRITICAL(&s_lock);
+    if (watchdog) {
+        ESP_LOGW(TAG, "1.08 presence watchdog: BUSY silent 180s -> Ready (terminal status lost)");
+    }
     return changed;
 }
 

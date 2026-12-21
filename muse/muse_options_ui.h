@@ -17,7 +17,9 @@
 #pragma once
 #include <stdbool.h>
 #include "lvgl.h"
-void muse_options_ui_start(int width, int height, bool round, const lv_font_t *font);
+/* open_y: top of the collapsed "Options" button, chosen by the face layout
+ * (muse_ui.c) so it sits below the state word instead of on top of it. */
+void muse_options_ui_start(int width, int height, bool round, const lv_font_t *font, int open_y);
 void muse_options_ui_tick(bool available);
 /* The picker covers the screen: its touches are not the face's push-to-talk. */
 bool muse_options_ui_open(void);

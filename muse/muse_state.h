@@ -125,7 +125,8 @@ typedef enum {
 static inline muse_presence_t muse_presence_from_code(const char *code)
 {
     if (!code || !code[0]) return MUSE_PRESENCE_UNKNOWN;
-    if (!strcmp(code, "online") || !strcmp(code, "idle")) return MUSE_PRESENCE_IDLE;
+    if (!strcmp(code, "online") || !strcmp(code, "idle") ||
+        !strcmp(code, "completed") || !strcmp(code, "failed")) return MUSE_PRESENCE_IDLE;
     if (!strcmp(code, "needs_approval")) return MUSE_PRESENCE_APPROVAL;
     if (!strcmp(code, "out_of_credits")) return MUSE_PRESENCE_NO_CREDITS;
     return MUSE_PRESENCE_BUSY;
@@ -134,6 +135,17 @@ static inline muse_presence_t muse_presence_from_code(const char *code)
 /* Sets Muse's status. An approval wakes the screen, once, on a face that
  * shows the status: not again for a reconnect that finds one still pending. */
 void muse_state_set_presence(muse_presence_t presence, const char *text);
+/* 1.03 push ack: a BUSY presence (spinner + activity text) back to IDLE
+ * (Ready) at once, logged. APPROVAL / NO_CREDITS are a real pending
+ * question and are never cleared here. True if it cleared. Any task. */
+bool muse_state_clear_busy_presence(void);
+/* 1.03 push ack, session -> voice task: the push's own reply turn ends
+ * now (caption + spinner go, back to Ready) instead of waiting out its
+ * settle/cap. The voice task takes (and clears) it in its reply loop;
+ * a stale one is cleared when a reply loop starts, so a normal dialogue
+ * that begins after the tap is never cut by it. */
+void muse_state_request_push_ack(void);
+bool muse_state_take_push_ack(void);
 /* Set by the UI: whether its face shows the status. A face that doesn't (the
  * v1.0 home, the e-paper UI) never wakes for an approval it can't show. */
 void muse_state_show_presence(bool shown);

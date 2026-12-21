@@ -31,6 +31,7 @@
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "esp_check.h"
+#include "esp_codec_dev.h"   /* esp_codec_dev_set_vol_curve (v61 volume top) */
 #include "esp_codec_dev_defaults.h"
 #include "esp_lcd_panel_io.h"
 #if CONFIG_MUSE_BAMBU175
@@ -90,7 +91,18 @@ static const char *TAG = "board";
 #define DRAW_BUF_LINES 118      /* four bands to the screen (muse_lcd_bands.h) */
 #endif
 #define LCD_TE GPIO_NUM_13      /* the panel's tearing effect, on both boards */
+/* v61: 16-row DMA chunks (was 8) on this build: half the pieces,
+ * half the piece gaps in a whole-frame present. Two buffers, not
+ * three: 16x466x2x3 = ~45 KB of internal DMA RAM against ~27 KB
+ * measured free (v59 heartbeat) with the tunnel already blocking
+ * on DMA headroom at 6.9 KB free (v60) -- three buffers would
+ * starve Wi-Fi/tunnel/TTS. 16x2 is ~30 KB, +15 KB over v60;
+ * acceptance watches the int/dma heartbeat and TTS prestart. */
+#if CONFIG_MUSE_BAMBU175
+#define LCD_CHUNK_BYTES (BSP_LCD_H_RES * 8 * 2)   /* 1.02: match bands 8-row cap (was 16) */
+#else
 #define LCD_CHUNK_BYTES (BSP_LCD_H_RES * 8 * 2)
+#endif
 #if CONFIG_MUSE_BOARD_WAVESHARE_S3_175
 #define PMU_KEY_EVERY 2         /* poll the PMU over I2C every 20 ms */
 #else
@@ -278,13 +290,15 @@ static lv_display_t *display_start(lv_indev_t **touch)
     lv_display_add_event_cb(disp, round_area, LV_EVENT_INVALIDATE_AREA, NULL);
     /* Tearing effect on (V-blank only), as the 1.75C's BSP already asks. */
     esp_lcd_panel_io_tx_param(s_io, (0x02 << 24) | (0x35 << 8), (uint8_t[]){ 0x00 }, 1);
-    /* v14: time each band against the panel's scan, not just TE's edge.
-     * The 466x466 CO5300's phase was measured on this glass on another
-     * board (board_m5stack_stopwatch.c: the scan starts ~0.24 ms before
-     * TE's falling edge, 300 us used with margin); without it a full
-     * screen write (~26 ms) outruns the ~16.8 ms refresh and tears.
-     * Not yet verified on this board -- check on hardware. The QSPI
-     * clock is deliberately left alone. */
+    /* v14/v61: the TE present scheduler times each frame against
+     * the panel's scan. The 466x466 CO5300's phase was measured on
+     * this glass on another board (board_m5stack_stopwatch.c: the
+     * scan starts ~0.24 ms before TE's falling edge, 300 us used
+     * with margin). CALIBRATION PENDING on this board (no hardware
+     * at build time): v61 keeps 300 us and logs the measured TE
+     * period/blanking, present intervals and drop/late counters
+     * every 10 s ("v61 present: ...", late-sent must stay 0) for
+     * the hardware run that replaces this borrowed value. */
     muse_lcd_bands_set_te_phase(300, "the 1.75-inch 466x466 CO5300");
     muse_lcd_bands_set_te(LCD_TE);
 
@@ -430,6 +444,21 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
     esp_codec_dev_cfg_t in_cfg = { .dev_type = ESP_CODEC_DEV_TYPE_IN, .codec_if = adc, .data_if = data_if };
     *spk = esp_codec_dev_new(&out_cfg);
     *mic = esp_codec_dev_new(&in_cfg);
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175
+    /* v61 (ning: maximum volume a little louder) shifted the curve
+     * up 2 dB; 1.01 (ning: 100% still too quiet) shifts it 3 dB
+     * more: 0 -> -45 dB, 100 -> +5 dB, still 0.5 dB/step, about
+     * x1.41 amplitude over v62 at the same setting (volume 94 now
+     * equals v62's 100). Peaks near full scale will clip more at
+     * the very top -- that is the trade ning asked for; if 100
+     * distorts, 94-96 keeps v62's loudness with less clipping. */
+    if (*spk) {
+        esp_codec_dev_vol_map_t map[2] = { { .vol = 0, .db_value = -45.0f },
+                                           { .vol = 100, .db_value = 5.0f } };
+        esp_codec_dev_vol_curve_t curve = { .vol_map = map, .count = 2 };
+        esp_codec_dev_set_vol_curve(*spk, &curve);   /* copied; volume 0 stays mute */
+    }
+#endif
     return *spk && *mic ? ESP_OK : ESP_FAIL;
 }
 

@@ -88,6 +88,15 @@ void muse_hatch_turn_end(void);
 /* Abandons the turn (tap, or barge-in during the reply). */
 void muse_hatch_turn_cancel(void);
 
+/* 1.03: the proactive push card was tapped (acknowledged). One tap
+ * clears all four layers at once: the held push row (never played
+ * again), the push's own reply turn (even when ning's own long-press
+ * turn produced the push -- 1.02's own-turn guard skipped exactly
+ * that case), its caption, and a BUSY presence back to Ready. A newer
+ * unrelated turn and a pending Options/approval question are left
+ * alone. Any task; the session task does the work and logs it. */
+void muse_hatch_push_ack(void);
+
 /*
  * Photo with voice notes (CONFIG_MUSE_PHOTO_NOTES): sends a photo with a
  * voice note being recorded. Once the note's audio has gone, the photo

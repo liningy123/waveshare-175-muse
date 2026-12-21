@@ -18,6 +18,7 @@
 #include "muse_options_ui.h"
 #include "muse_options.h"
 #include "muse_state.h"
+#include "muse_lang.h"
 #include <stdint.h>
 #include <math.h>
 
@@ -86,21 +87,26 @@ static lv_obj_t *label(lv_obj_t *parent, const char *text)
     return obj;
 }
 
-void muse_options_ui_start(int width, int height, bool round, const lv_font_t *font)
+void muse_options_ui_start(int width, int height, bool round, const lv_font_t *font, int open_y)
 {
     s_view = lv_malloc_zeroed(sizeof(*s_view));
     if (!s_view) return;
     s_font = font;
     s_open = lv_button_create(lv_layer_top());
     lv_obj_set_size(s_open, LV_SIZE_CONTENT, 36);
-    lv_obj_align(s_open, LV_ALIGN_TOP_MID, 0, height > 300 ? 54 : 22);
+    /* v62: open_y comes from the face layout, one line below the state
+     * word. The old hardcoded 54 (22 small) was the state word's own slot
+     * (58 on the 466 face, 22 small), so a collapsed picker drew "Options"
+     * centred over "Needs approval" -- the two are up together exactly
+     * while an approval waits and the picker is collapsed. */
+    lv_obj_align(s_open, LV_ALIGN_TOP_MID, 0, open_y);
     lv_obj_add_event_cb(s_open, open_options, LV_EVENT_CLICKED, NULL);
     lv_obj_set_style_bg_opa(s_open, LV_OPA_TRANSP, 0);
     lv_obj_set_style_shadow_width(s_open, 0, 0);
     lv_obj_set_style_border_width(s_open, 0, 0);
     /* A percent-width child in a content-width button creates a sizing cycle
      * and collapses the control to a small blank square on the device. */
-    lv_obj_t *open_label = label(s_open, "Options");
+    lv_obj_t *open_label = label(s_open, muse_lang_menu("Options"));
     lv_obj_set_width(open_label, LV_SIZE_CONTENT);
     lv_obj_add_flag(s_open, LV_OBJ_FLAG_HIDDEN);
 

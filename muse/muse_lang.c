@@ -87,6 +87,11 @@ static const muse_lang_entry_t ZH[] = {
     { "REPLY TOO LONG", "回复太长" },
     { "REPLY TOO LONG: SEE MUSE APP", "回复太长，看 Muse 应用" },
     { "OUT OF MEMORY", "内存不够" },
+    /* Presence state word (muse_ui.c) */
+    { "Working", "工作中" },
+    { "Needs approval", "需要批准" },
+    { "Out of credits", "额度用完" },
+    { "Options", "选项" },
 };
 
 static const char *zh_lookup(const char *en)
@@ -158,6 +163,9 @@ static const muse_lang_entry_t ZH_MENU[] = {
     { "Screen", "屏幕" },
     { "Button", "按键" },
     { "Ready", "就绪" },
+    { "Options", "选项" },
+    { "Needs approval", "需要批准" },
+    { "Working", "工作中" },
     { "No phone", "无手机" },
     { "Start", "开始" },
     { "End", "结束" },

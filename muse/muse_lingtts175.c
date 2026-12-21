@@ -45,6 +45,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_timer.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lingtts.h"
@@ -105,6 +106,26 @@ const char _ctype_[257] = {
 #define PREBUFFER_BYTES (16000 * 2 * 3 / 2)        /* 1.5 s, full ring */
 #define PREBUFFER_SMALL_BYTES (16000 * 2)          /* 1.0 s, small ring */
 #define REFILL_BYTES (16000 * 2 * 3 / 4)           /* resume at 0.75 s */
+/* 1.06: long replies occasionally stuttered (ning, 1.05 hardware
+ * test: everything else fine). Synthesis averages RTF ~0.42, but
+ * the frontend pauses between sentences/segments and the worker
+ * shares core 1 with the UI at the same priority, so a long reply
+ * can still drain the 3 s ring + 1 s reply stream during a slow
+ * stretch; the feeder then inserts silence until 0.75 s refills,
+ * which is the audible gap. Long text (> ~120 Chinese chars,
+ * roughly 25 s+ of speech) therefore gets a 6 s ring and a 3 s
+ * prebuffer head start when PSRAM allows (tiered fallback to the
+ * old 3 s / 1.5 s rings, so tight memory behaves exactly as
+ * 1.05), and resumes after a dry ring at 0.5 s instead of
+ * 0.75 s so any remaining gap is shorter. Short replies keep
+ * the 1.05 sizes and first-sound delay unchanged. Cost: ~96 KB
+ * more PSRAM held only while a long reply speaks, and ~0.6 s
+ * extra first-sound delay on long replies (3 s of audio at
+ * RTF 0.42 synthesizes in ~1.3 s vs ~0.6 s for 1.5 s). */
+#define LONG_TEXT_BYTES 360
+#define RING_LONG_BYTES (16000 * 2 * 6)
+#define PREBUFFER_LONG_BYTES (16000 * 2 * 3)       /* 3.0 s, long ring */
+#define REFILL_LONG_BYTES (16000 * 2 / 2)          /* resume at 0.5 s */
 #define OUT_LOW_BYTES (16000 * 2 / 4)              /* reply stream < 0.25 s */
 /* Headroom left for LVGL caption drawing and the session while
  * speaking; below this the reply is captions only (and the screen
@@ -127,6 +148,11 @@ static atomic_uint s_frames;         /* real frames fed to s_out */
 static atomic_uint s_synth_frames;
 static atomic_uint s_underruns;
 static atomic_uint s_min_level;      /* lowest ring level after start, bytes */
+/* 1.08 duty-cycle yield stats (worker task only, reset per reply). */
+static int64_t s_pcm_last_us;
+static unsigned s_pcm_max_gap_ms;
+static unsigned s_pcm_max_n;
+static unsigned s_yields;
 
 /* One reply's engine: arenas + partition mmaps, all freed after. */
 typedef struct {
@@ -190,13 +216,16 @@ static void engine_teardown(engine_t *e)
 /* Allocate arenas + ring sized to the free PSRAM actually available
  * with the session up, instead of v33's fixed 448 KB guard that the
  * session made unreachable. False: captions only. */
-static bool engine_create(size_t *ring_bytes)
+static bool engine_create(size_t *ring_bytes, bool long_text)
 {
     size_t fe_bytes = lingtts_fe_arena_size_split();
     size_t need = fe_bytes + SHARED_BYTES + TTS_ARENA_BYTES;
     size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
-    if (free_psram >= need + RING_BYTES + MARGIN_BYTES) {
+    if (long_text &&
+        free_psram >= need + RING_LONG_BYTES + MARGIN_BYTES) {
+        *ring_bytes = RING_LONG_BYTES;
+    } else if (free_psram >= need + RING_BYTES + MARGIN_BYTES) {
         *ring_bytes = RING_BYTES;
     } else if (free_psram >= need + RING_SMALL_BYTES + MARGIN_BYTES) {
         *ring_bytes = RING_SMALL_BYTES;
@@ -271,6 +300,32 @@ static void engine_destroy(void)
 static int on_pcm(const int16_t *pcm, size_t n, void *user)
 {
     (void)user;
+    /* 1.08: worker prio 6 (1.07, fixes long-sentence stutter) starved
+     * LVGL prio 5 on core 1 for whole synthesis bursts -- the avatar
+     * froze in segments then jumped. Average RTF is ~0.42, so while
+     * the ring holds >= 1 s of audio, hand the UI ~3 ms every ~13 ms
+     * (about 23% of core 1; effective RTF ~0.55, still ~2x margin).
+     * Ring low: never yield, synthesis runs flat out -- the
+     * long-sentence defence stays. Stats land in speak done so
+     * hardware can show whether on_pcm granularity covers the
+     * frontend pauses (max gap). */
+    {
+        int64_t now_us = esp_timer_get_time();
+        if (s_pcm_last_us > 0) {
+            unsigned gap_ms = (unsigned)((now_us - s_pcm_last_us) / 1000);
+            if (gap_ms > s_pcm_max_gap_ms) s_pcm_max_gap_ms = gap_ms;
+        }
+        if ((unsigned)n > s_pcm_max_n) s_pcm_max_n = (unsigned)n;
+        static int64_t s_last_yield_us;
+        if (s_ring && xStreamBufferBytesAvailable(s_ring) >= 16000 * 2 &&
+            now_us - s_last_yield_us >= 10000 &&
+            !atomic_load(&s_stop)) {
+            s_last_yield_us = now_us;
+            s_yields++;
+            vTaskDelay(pdMS_TO_TICKS(3));
+        }
+        s_pcm_last_us = esp_timer_get_time();
+    }
     size_t bytes = n * sizeof(int16_t);
     const uint8_t *p = (const uint8_t *)pcm;
     while (bytes > 0) {
@@ -326,8 +381,21 @@ static void worker(void *arg)
         atomic_store(&s_frames, 0);
         atomic_store(&s_synth_frames, 0);
         atomic_store(&s_underruns, 0);
+        s_pcm_last_us = 0;
+        s_pcm_max_gap_ms = 0;
+        s_pcm_max_n = 0;
+        s_yields = 0;
         size_t ring_bytes = RING_SMALL_BYTES;
-        bool ok = engine_create(&ring_bytes);
+        bool long_text = s_text && strlen(s_text) > LONG_TEXT_BYTES;
+        bool ok = engine_create(&ring_bytes, long_text);
+        if (ok && long_text) {
+            ESP_LOGI(TAG, "1.08 long reply (%u bytes): ring %u B, prebuffer %u B, worker prio %u",
+                     (unsigned)strlen(s_text), (unsigned)ring_bytes,
+                     (unsigned)(ring_bytes >= RING_LONG_BYTES
+                                    ? PREBUFFER_LONG_BYTES
+                                    : PREBUFFER_BYTES),
+                     (unsigned)uxTaskPriorityGet(NULL));
+        }
         s_ring_bytes = ring_bytes;
         atomic_store(&s_min_level, (unsigned)ring_bytes);
         s_ring = ok ? xStreamBufferCreateWithCaps(ring_bytes, 1,
@@ -359,9 +427,11 @@ static void worker(void *arg)
         }
         free(s_text);
         s_text = NULL;
-        ESP_LOGI(TAG, "speak done: %u frames, %u underruns, min ring %u B",
+        ESP_LOGI(TAG, "speak done: %u frames, %u underruns, min ring %u B, "
+                      "1.08 yields %u pcm-max-gap %u ms pcm-max-n %u",
                  atomic_load(&s_frames), atomic_load(&s_underruns),
-                 atomic_load(&s_min_level));
+                 atomic_load(&s_min_level), s_yields,
+                 s_pcm_max_gap_ms, s_pcm_max_n);
         atomic_store(&s_busy, false);
         atomic_store(&s_done, true);
     }
@@ -382,8 +452,10 @@ static void feeder(void *arg)
          * synthesis task; wait for it. */
         while (!atomic_load(&s_stop) && !atomic_load(&s_synth_done)) {
             /* s_ring_bytes is set by the synthesis task with the ring. */
-            size_t prebuffer = s_ring_bytes >= RING_BYTES ? PREBUFFER_BYTES
-                                                          : PREBUFFER_SMALL_BYTES;
+            size_t prebuffer = s_ring_bytes >= RING_LONG_BYTES
+                                   ? PREBUFFER_LONG_BYTES
+                               : s_ring_bytes >= RING_BYTES ? PREBUFFER_BYTES
+                                                            : PREBUFFER_SMALL_BYTES;
             if (s_ring && xStreamBufferBytesAvailable(s_ring) >= prebuffer) {
                 break;
             }
@@ -425,9 +497,12 @@ static void feeder(void *arg)
                  * inserted only if the reply stream itself runs
                  * nearly empty -- that is a real, counted underrun. */
                 bool counted = false;
+                size_t refill = s_ring_bytes >= RING_LONG_BYTES
+                                    ? REFILL_LONG_BYTES
+                                    : REFILL_BYTES;
                 while (!atomic_load(&s_stop) &&
                        !atomic_load(&s_synth_done) &&
-                       xStreamBufferBytesAvailable(s_ring) < REFILL_BYTES) {
+                       xStreamBufferBytesAvailable(s_ring) < refill) {
                     if (xStreamBufferBytesAvailable(s_out) < OUT_LOW_BYTES) {
                         if (!counted) {
                             counted = true;
@@ -451,6 +526,17 @@ static void feeder(void *arg)
  * opposite the chat task (core 0) so network/captions keep their
  * core. Stack 16 KB is the example's main-task size. Feeder is light
  * I/O, priority above synthesis so playback never waits on it.
+ * 1.08: worker priority 5 -> 6. 1.06's bigger ring/prebuffer did
+ * not change ning's long-reply stutter at all, which points at
+ * scheduling, not buffer size: the worker shared core 1 at
+ * priority 5 with the LVGL/UI task (MUSE_UI_PRIORITY 5), so a UI
+ * busy stretch (caption + character + rotation redraws while
+ * speaking) time-sliced synthesis until the ring + reply stream
+ * drained. Priority 6 puts synthesis above UI but level with the
+ * feeder and voice tasks, which mostly block on stream/I2S I/O;
+ * when the ring fills, on_pcm blocks and UI gets the core back,
+ * so this only wins CPU while actually synthesizing. The task
+ * sleeps on its notification when idle, so nothing else changes.
  * v58 moved both stacks to PSRAM (v57: worker create failed x3,
  * internal largest block 8K at first speak) and v59 added boot
  * prestart. v59 hardware test proved that fatal for the worker:
@@ -477,7 +563,7 @@ static bool ensure_tasks(void)
         return true;
     }
     if (!s_task &&
-        xTaskCreatePinnedToCoreWithCaps(worker, "lingtts175", 16384, NULL, 5,
+        xTaskCreatePinnedToCoreWithCaps(worker, "lingtts175", 16384, NULL, 6,
                                 &s_task, 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(TAG, "worker task create failed");
         return false;
@@ -500,9 +586,9 @@ static bool ensure_tasks(void)
 void muse_lingtts175_prestart(void)
 {
     if (ensure_tasks()) {
-        ESP_LOGI(TAG, "v60 TTS tasks prestarted (worker internal stack, feeder psram stack)");
+        ESP_LOGI(TAG, "1.08 TTS tasks prestarted (worker internal stack, feeder psram stack)");
     } else {
-        ESP_LOGW(TAG, "v60 TTS prestart failed; will retry at first speak");
+        ESP_LOGW(TAG, "1.08 TTS prestart failed; will retry at first speak");
     }
 }
 

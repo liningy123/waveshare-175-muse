@@ -1,8 +1,7 @@
 # Waveshare 1.75" Round AMOLED — Muse Firmware
 
-**Version 1.0** (internal build v60, hardware-verified on the author's
-device: local TTS spoke 8/8 replies with zero crashes/restarts, push
-cards, push-to-talk and realtime calls working).
+**Version 1.08** — the final release in this series, hardware-verified
+on the author's device. It supersedes v1.0 (internal build v60).
 
 Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.75** (base TF-card
 version, 16 MB flash, 8 MB PSRAM, 466×466 CO5300 AMOLED, QMI8658 IMU),
@@ -13,23 +12,31 @@ assistant terminal: realtime voice calls, push-to-talk voice notes,
 and an optional Bambu Lab printer status page via Home Assistant.
 
 > 基于 Muse gadget SDK 的微雪 ESP32-S3-Touch-AMOLED-1.75 圆屏固件
-> （v1.0，对应内部 v60，真机验证：本地 TTS 8 次完整播报、零崩溃）：
+> （v1.08，本系列收官版，真机验证）：
 > 实时语音通话、按键语音、唤醒词、本地中文 TTS、推送卡片、360°
 > 重力旋转、息屏表盘、设置界面，以及经 Home Assistant 的拓竹打印机
 > 状态页。
 
-## Highlights (v1.0 / internal v60)
+## Highlights (v1.08)
 
-- **Render-once rotation** — angle changes re-sample the cached frame
-  instead of re-rendering the whole LVGL scene; rotated frames are
-  paced to a 30 fps chase lock (motion: nearest-neighbour, settled:
-  bilinear edge smoothing). Settings opens and scrolls at whatever
-  angle the device is held — it does not spring upright.
+- **TE present scheduler + render-once rotation** — frames are paced
+  by the panel TE signal in measured 1/2/3-period gears and never
+  aborted mid-frame (no half-screen tearing); angle changes re-sample
+  the cached frame instead of re-rendering the whole LVGL scene
+  (motion: nearest-neighbour, settled: bilinear edge smoothing).
+  Settings opens and scrolls at whatever angle the device is held —
+  it does not spring upright. Boot/power/speaker icons stay fixed to
+  their physical keys; Wi-Fi (left), Hey Muse mic (centre, when on)
+  and battery (right) stay centred as a group.
 - **Local TTS** — LingTTS offline Mandarin synthesis for voice-note
   replies; the worker task is prestarted at boot on an internal-RAM
-  stack (see licensing note below).
+  stack (see licensing note below). Long replies use a larger ring
+  buffer and a raised worker priority with duty-cycle yields, so
+  speech does not stutter and the avatar animation keeps moving.
 - **Push cards** — proactive messages light the screen with a card and
-  a spoken alert; tap to dismiss.
+  a spoken alert, including from true screen-off on battery; tap to
+  dismiss (card, caption, spinner and spoken alert clear together),
+  or let the card expire back to Ready.
 - **Noto Sans SC** CJK captions (SIL OFL 1.1), anti-aliased 4 bpp,
   the default in `sdkconfig.muse-waveshare-s3-175`.
 - Original minimal watch face (`muse/muse_watch175_face.c`), written
@@ -37,10 +44,15 @@ and an optional Bambu Lab printer status page via Home Assistant.
 - Optional Bambu Lab printer page (Home Assistant), off by default in
   Settings, polling only while shown.
 
-Note: compared with the author's private v60 build, this source tree
+- **Clock / sleep** — the screen-off face follows rotation, keeps
+  time, re-syncs periodically, and the two-stage timeout (Muse UI →
+  watch face → fully off) follows the Settings interval, so the
+  panel does not stay lit on battery.
+
+Note: compared with the author's private 1.08 build, this source tree
 substitutes the original watch face above, defaults CJK captions to
 Noto Sans SC, and uses a placeholder Home Assistant host. Everything
-else is the v60 code.
+else is the 1.08 code.
 
 ## Layout
 

@@ -457,10 +457,11 @@ void muse_subs_ui_init(void)
         return;
     }
     size_t n = (size_t)s_bw * s_bh;
+    s_lock = xSemaphoreCreateMutex();
+#if CONFIG_MUSE_VIDEO
     s_text[0] = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_text[1] = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_bg = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_lock = xSemaphoreCreateMutex();
     if (!s_text[0] || !s_text[1] || !s_bg || !s_lock) {
         ESP_LOGW(TAG, "no memory for subtitles");
         return;
@@ -470,6 +471,15 @@ void muse_subs_ui_init(void)
     memset(s_text[0], 0, n);
     memset(s_text[1], 0, n);
     make_backdrop();
+#else
+    /* 1.02: no video on this board -- the band bitmaps (~71KB PSRAM)
+     * were allocated and never read. Tall captions don't use them. */
+    (void)n;
+    if (!s_lock) {
+        ESP_LOGW(TAG, "no memory for subtitles");
+        return;
+    }
+#endif
     muse_subs_init(&s_m);
     build_tall();
     s_ready = true;

@@ -49,7 +49,10 @@ static const char *TAG = "rotate175";
 
 #define THETA_SIGN 1.0f
 #define SAMPLE_MS 16            /* v59: ~62 Hz sampling (QMI8658 accel ODR 62.5 Hz is the cap) */
-#define INVALIDATE_MS 33        /* v59: angle emission paced to the 30 fps rotated-frame lock */
+#define INVALIDATE_MS 16        /* v62: emit at sample rate; the TE present scheduler paces
+                                 * presents to the measured gear (1 TE period when the
+                                 * frame service fits, else 2/3) and snapshots phi at
+                                 * present time, merging emissions between presents */
 #define FLAT_ENTER_MG 320       /* in-plane gravity below: lying flat, hold */
 #define FLAT_EXIT_MG 450
 #define SNAP_DEG 1.2f           /* settle onto a cardinal angle inside this */
@@ -81,7 +84,7 @@ static int64_t s_last_us;
 static int64_t s_last_invalidate_us;
 static float s_invalidated_phi;
 static int64_t s_phi_moved_us;   /* v56: last visible phi move (settle redraw) */
-static bool s_settle_redrawn = true;
+static int s_settle_tries = 3;   /* 1.06: settle refresh retries left */
 static int64_t s_gyro_hot_us, s_acc_hot_us;
 static int64_t s_dizzy_until_us, s_dizzy_cooldown_us;
 static int64_t s_log_us;
@@ -239,7 +242,7 @@ static void drive_phi(float target, float dt, int64_t now)
         s_last_invalidate_us = now;
         s_invalidated_phi = s_phi;
         s_phi_moved_us = now;
-        s_settle_redrawn = false;
+        s_settle_tries = 0;
         angle_refresh();
     }
     /* v56: fast turning draws nearest-neighbour (smoothness first);
@@ -248,9 +251,15 @@ static void drive_phi(float target, float dt, int64_t now)
      * settle refresh is also the guarantee that the final angle is
      * shown even if the last moving tick merged, was suppressed
      * behind a content frame, or dropped on a full queue. */
-    if (!s_settle_redrawn && now - s_phi_moved_us > 180000 &&
-        fabsf(s_phi) > 0.05f) {
-        s_settle_redrawn = true;
+    /* 1.06: retry the settle refresh (180/450/800 ms): one shot could
+     * be silently dropped (full queue / stale rot frame / TE window)
+     * leaving the fast-turn nearest-neighbour frame on show -- thin
+     * 20 px strokes broken into mosaic on a static card/settings/
+     * clock. Retries re-sample the rotcache in the smooth tier. */
+    static const int64_t settle_at_us[3] = { 180000, 450000, 800000 };
+    if (s_settle_tries < 3 && fabsf(s_phi) > 0.05f &&
+        now - s_phi_moved_us > settle_at_us[s_settle_tries]) {
+        s_settle_tries++;
         s_last_invalidate_us = now;
         s_invalidated_phi = s_phi;
         angle_refresh();
@@ -358,8 +367,23 @@ static void tick(lv_timer_t *timer)
      * phi!=0 still take the full-frame path). While a finger is
      * down phi freezes wherever it is, so gestures keep one rigid
      * touch mapping and submenu taps land. */
-    if (atomic_load(&s_touch_down)) {
-        return;   /* frozen under the finger; dizzy above still runs */
+    /* 1.06: while touching, frames present nearest-neighbour; on
+     * release phi may not move again, so without this the nearest
+     * frame (broken thin strokes) stayed indefinitely (settings
+     * scroll). Arm the settle retries from the release moment. */
+    {
+        static bool was_touch_down;
+        bool td = atomic_load(&s_touch_down);
+        if (was_touch_down && !td) {
+            s_phi_moved_us = now;
+            s_settle_tries = 0;
+        }
+        was_touch_down = td;
+        if (td) {
+            /* Still drive the settle clock? No: phi is frozen and
+             * the finger owns the screen; retries start at release. */
+            return;   /* frozen under the finger; dizzy above still runs */
+        }
     }
     if (s_mode != MUSE_ROTATE175_360) {
         drive_phi(s_mode == MUSE_ROTATE175_90 ? 90.0f : 180.0f, dt, now);
@@ -459,7 +483,7 @@ void muse_rotate175_init(void)
         return;
     }
     lv_timer_create(tick, SAMPLE_MS, NULL);
-    ESP_LOGI(TAG, "v60 rotation %s, mode %s (QMI8658 16ms sampling, 30fps angle emission, render-once cached-frame rotate-refresh, key icons fixed to keys, clock follows rotation mode, magnetic cardinal well, motion-nearest/settled-bilinear rotation sampling, dizzy boot shield, Noto Sans SC, settings follows rotation no upright spring, touch-frozen phi, 30fps rotated chase no slip cascade)",
+    ESP_LOGI(TAG, "1.08 rotation %s, mode %s (QMI8658 16ms sampling, TE present scheduler measured gear 1/2/3 TE periods never abort mid-frame, render-once cached-frame rotate-refresh, Boot/power/speaker icons fixed to keys, Wi-Fi left battery right with Hey Muse mic between them when on, clock follows rotation mode, magnetic cardinal well, motion-nearest/settled-bilinear rotation sampling, dizzy boot shield, Noto Sans SC, settings follows rotation no upright spring, touch-frozen phi)",
              s_enabled ? "on" : "off",
              s_mode == MUSE_ROTATE175_360 ? "360" :
              s_mode == MUSE_ROTATE175_90 ? "90" : "180");

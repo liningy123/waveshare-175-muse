@@ -460,6 +460,11 @@ static void set_text(lv_obj_t *l, const char *text)
     if (lv_obj_get_style_text_font(l, 0) != want &&
         muse_text_has_cjk(text)) {
         lv_obj_set_style_text_font(l, want, 0);
+        /* 1.06: the label height was fixed for the creation font
+         * (Montserrat16, ~19 px); MiSans20 needs its 24 px line or
+         * glyphs clip top/bottom (settings value column mosaic,
+         * e.g. the connected-state value). */
+        lv_obj_set_height(l, lv_font_get_line_height(want));
     }
 #endif
     if (!muse_lang_showable(text)) {
@@ -4317,7 +4322,7 @@ void muse_settings_ui_build(lv_obj_t *tile)
     build_home(tile);
     show(s_home);
 #if CONFIG_MUSE_BAMBU175
-    lv_timer_create(nav_drag_tick, 15, NULL);   /* v49 drag-back */
+    lv_timer_create(nav_drag_tick, LV_DEF_REFR_PERIOD, NULL);   /* v49 drag-back; 1.01: sample per touch read */
 #endif
 }
 

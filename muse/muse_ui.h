@@ -35,6 +35,10 @@ void muse_ui_page_name(char *buf, size_t n);
 /* From any task: the screen has gone dark for sleep (and not yet woken). */
 bool muse_ui_dark(void);
 bool muse_ui_settings_open(void);   /* Settings page is showing (v60: rotation no longer springs upright for it) */
+/* v61: a moving picture owns the screen (pull-down, page drag,
+ * snap, Settings, push image, volume swipe): present it as one
+ * whole frame through the TE scheduler. Any task. */
+bool muse_ui_present_whole_frame(void);
 
 /* From any task: the brightness a running app asks for, 1 to 100, or 0 for
  * the person's own setting again. */

@@ -1168,6 +1168,14 @@ static bool update_power(void)
     static bool paused;
     bool pause = muse_board->display_pause && muse_state_on_battery() && muse_state_asleep()
                  && muse_ui_dark() && muse_voice_resting();
+#if CONFIG_MUSE_BAMBU175
+    /* 1.06: the screen-off clock counts as "dark" (s_dark) while it is
+     * lit, so unplugging paused LVGL and froze the clock face lit --
+     * no rotation, no minute tick, no expiry to true dark, touch in
+     * deep sleep. While the clock shows, LVGL must keep running; once
+     * it expires/hides, the pause below resumes on its own. */
+    pause = pause && !muse_ui_clock175_showing();
+#endif
 #if CONFIG_MUSE_MIRROR
     /* The viewer needs LVGL timers even while the physical screen is dark. */
     pause = pause && !muse_mirror_connected();
@@ -1213,6 +1221,16 @@ static bool update_wifi_nap(TickType_t now, bool paused)
     }
     bool nap = paused && !muse_voice_notes_waiting()
                && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
+#if CONFIG_MUSE_BAMBU175
+    /* 1.08 screen-off push (ning): the wake+card chain already works
+     * from dark/screensaver, but the automatic Wi-Fi nap after ~2 min
+     * of battery resting took the device off the network, so a push
+     * never arrived. Keep Wi-Fi associated (MAX_MODEM beacon listen)
+     * while dark; display pause + CPU low stay. A manual ">nap"
+     * (s_nap_now) still naps. Cost is battery, the price of
+     * screen-off push; plugged in never napped anyway. */
+    if (!s_nap_now) nap = false;
+#endif
     if (nap != napping) {
         napping = nap;
         ESP_LOGI(TAG, "Wi-Fi %s", nap ? "napping" : "waking");

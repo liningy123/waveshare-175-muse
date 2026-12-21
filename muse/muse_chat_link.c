@@ -1031,6 +1031,11 @@ void muse_hatch_turn_cancel(void)
     xQueueReset(s_events);
 }
 
+void muse_hatch_push_ack(void)
+{
+    /* No proactive push card on the Link path: nothing held to drop. */
+}
+
 bool muse_hatch_incoming(void)
 {
     return false;   /* replies come on the turn's own session */

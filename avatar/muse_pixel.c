@@ -771,17 +771,23 @@ typedef enum {
     EYES_DIZZY,
 } eye_style_t;
 
-/* v55 dizzy eye: a true Archimedean spiral (r grows linearly with
- * angle), both eyes turning the same slow way. The v54 spiral's
- * turn spacing was 1.19 cells with a 1-cell line, so adjacent
- * turns merged into scribble after rounding; now ~1.43 turns with
- * 1.61-cell spacing (0.6-cell clear gap), about 5.2 cells across. */
+/* v61 dizzy eye (ning: clear rings, not a blob): a true
+ * Archimedean spiral (r grows linearly with angle), both eyes
+ * turning the same slow way, same phase. Fewer turns and a wider
+ * pitch than v55 (1.34 turns, 2.10-cell turn spacing against the
+ * 1-cell line: a full clear cell of face between rings, where
+ * v55's 1.61-cell spacing left 0.6 and adjacent turns merged
+ * after rounding), and bigger -- 6.8 cells across (~34 px on the
+ * 466 panel) against 5.2 -- so the 1-cell stroke reads thick
+ * with the gap intact. Host-rendered at four phases: rings stay
+ * separate at every phase. Denser sampling (0.10 rad) keeps the
+ * outer ring unbroken. */
 static void draw_dizzy_eye(float ex, float ey, float t, float dir, float scale)
 {
     (void)dir;   /* both eyes same direction, same phase */
-    float phase = t * 1.4f;   /* 80 deg/s: visible in the 2.8 s show */
-    for (float a = 0; a < 9.0f; a += 0.18f) {
-        float r = (0.30f + a * 0.256f) * scale;
+    float phase = t * 1.1f;   /* 63 deg/s: a slow turn, visible in the 2.8 s show */
+    for (float a = 0; a < 8.4f; a += 0.10f) {
+        float r = (0.60f + a * 0.334f) * scale;
         px(iround(ex + cosf(phase + a) * r),
            iround(ey + sinf(phase + a) * r), C_IRIS);
     }
@@ -1376,8 +1382,13 @@ void muse_pixel_render(const muse_pose_t *p)
 
     float blush = (0.55f + happy * 0.45f + (mode == MUSE_MODE_SPEAKING ? 0.15f : 0.0f))
                   * (1.0f - 0.2f * dizzy);   /* a little pale, still cute */
-    draw_blush(iround(j.fx - j.fa * 0.72f), iround(eye_y + 2), blush);
-    draw_blush(iround(j.fx + j.fa * 0.72f), iround(eye_y + 2), blush);
+    /* v61: the bigger dizzy spiral reaches the blush's old spot;
+     * while dizzy the blush sits a cell lower and further out so
+     * it never paints over the rings. */
+    float blush_dx = j.fa * (style == EYES_DIZZY ? 0.80f : 0.72f);
+    int blush_y = iround(eye_y + (style == EYES_DIZZY ? 3 : 2));
+    draw_blush(iround(j.fx - blush_dx), blush_y, blush);
+    draw_blush(iround(j.fx + blush_dx), blush_y, blush);
 
     draw_mouth(iround(j.fx), iround(eye_y + 3), mouth, mouth_open);
 

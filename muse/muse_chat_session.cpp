@@ -201,7 +201,7 @@ enum cmd_type_t : uint8_t {
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     CMD_UI_TEXT,
 #endif
-    CMD_TEXT_CANCEL, CMD_WAKE, CMD_INCOMING, CMD_OPTION,
+    CMD_TEXT_CANCEL, CMD_WAKE, CMD_INCOMING, CMD_OPTION, CMD_PUSH_ACK,
 #if CONFIG_MUSE_PHOTO_NOTES
     CMD_PHOTO,
 #endif
@@ -2629,6 +2629,14 @@ static struct {
  * (or a queue-full card that was never held) cannot chirp twice. */
 static char s_push_done[MAX_MSGS][80];
 static int s_npush_done;
+/* 1.03: the push card on screen now -- its message id and the turn
+ * generation that was running when it showed. A tap (CMD_PUSH_ACK)
+ * clears exactly this push: its held row and, if that same turn (or
+ * the incoming turn playing this id) is still running, that turn. A
+ * newer turn ning started after the card showed has a new generation
+ * and is never cut by the tap. Cleared when acked. */
+static char s_push_card_id[80];
+static uint32_t s_push_card_gen;
 
 static void proactive_arm_wait(const char *src_id, bool marker_seen, const char *why)
 {
@@ -2780,8 +2788,23 @@ static bool proactive_event(const char *event, cJSON *payload, cJSON *line)
     muse_state_poke();
     muse_ui_notify_show("Muse", p, 30);   /* v39: auto-dismiss after 30 s (tap closes sooner) */
     id_remember(s_push_done, &s_npush_done, id);
-    ESP_LOGI(TAG, "proactive push: wake+card shown (asleep was %d id=%s merged=%d)",
-             was_asleep, id, merged);
+    strlcpy(s_push_card_id, id, sizeof(s_push_card_id));   /* 1.03: tap clears this push */
+    s_push_card_gen = s_turn.gen;
+    if (s_turn.phase == P_WAIT_REPLY && find_msg(id) >= 0) {
+        /* 1.03 root cause (ning's long-press test): the marked message
+         * is this turn's own reply, already streaming caption + TTS.
+         * Holding it again played the same text a second time as an
+         * incoming turn after the tap -- caption and spinner that
+         * would not clear. Card + this turn's speech is the one
+         * showing; do not hold a duplicate. */
+        ESP_LOGI(TAG, "1.08 proactive push already in current turn, not held again (id=%s)", id);
+        proactive_unstash(id);
+        free(owned);
+        return true;
+    }
+    ESP_LOGI(TAG, "1.08 proactive push: wake+card shown (asleep was %d dark=%d clock=%d id=%s merged=%d)",
+             was_asleep, muse_ui_dark() ? 1 : 0,
+             muse_ui_clock175_showing() ? 1 : 0, id, merged);
     if (cJSON_GetArraySize(s_pending.replies) >= MAX_MSGS) {
         ESP_LOGW(TAG, "proactive drop: queue-full (card shown, not spoken id=%s)", id);
         proactive_unstash(id);
@@ -2821,6 +2844,67 @@ static bool proactive_event(const char *event, cJSON *payload, cJSON *line)
     free(kept);
     free(owned);
     return true;
+}
+
+/* 1.03: the push card was tapped. Clear all four layers in one go --
+ * held push row, the push's own reply turn, its caption, BUSY
+ * presence -- and log it, instead of 1.02's card-only clear that left
+ * caption + spinner until the 180 s watchdog / turn cap. Session task
+ * only (owns s_turn / s_pending). */
+static void push_ack(void)
+{
+    if (!s_push_card_id[0]) {
+        ESP_LOGI(TAG, "1.08 push ack: no card tracked, nothing to clear");
+        return;
+    }
+    char id[80];
+    strlcpy(id, s_push_card_id, sizeof(id));
+    s_push_card_id[0] = '\0';
+    /* Layer 1: the held push row, so it never plays after the tap.
+     * Only rows that were carded pushes go; a late reply to ning's own
+     * request held beside it stays. */
+    int dropped = 0;
+    for (int i = cJSON_GetArraySize(s_pending.replies) - 1; i >= 0; i--) {
+        cJSON *row = cJSON_GetArrayItem(s_pending.replies, i);
+        const char *row_id = row ? msg_id(row, nullptr) : nullptr;
+        if (row_id && (!strcmp(row_id, id) || id_listed(s_push_done, s_npush_done, row_id))) {
+            cJSON_DeleteItemFromArray(s_pending.replies, i);
+            dropped++;
+        }
+    }
+    if (s_pending.replies && !cJSON_GetArraySize(s_pending.replies)) {
+        cJSON_Delete(s_pending.replies);
+        s_pending.replies = nullptr;
+        s_incoming = false;
+    }
+    /* Layer 2: the push's own reply turn -- the turn that produced it
+     * (ning's long-press turn included; 1.02 skipped own turns, which
+     * is the exact test path) or the incoming turn playing it. A
+     * newer unrelated turn (new generation, no push message) and a
+     * typed turn are left alone. */
+    bool push_turn = s_turn.phase != P_IDLE && !s_turn.text &&
+                     (s_turn.gen == s_push_card_gen || find_msg(id) >= 0);
+    if (push_turn) {
+#if CONFIG_MUSE_LINGTTS175
+        muse_lingtts175_stop();
+#endif
+        muse_state_request_push_ack();   /* voice loop exits to Ready now */
+        emit(MUSE_HATCH_EV_DONE, nullptr);
+        turn_finish();
+    }
+    /* Layers 3+4: caption and BUSY presence, immediately. APPROVAL
+     * (Options / Needs approval) is untouched by the clear. When a
+     * newer unrelated turn is running its caption/presence are its
+     * own, so only clear when no such turn owns the face. */
+    bool face_ours = push_turn || s_turn.phase == P_IDLE;
+    if (face_ours) {
+        muse_state_set_caption("%s", "");
+        muse_state_set_progress(0);
+    }
+    bool presence_cleared = face_ours && muse_state_clear_busy_presence();
+    ESP_LOGI(TAG, "1.08 push ack: card tapped, held-dropped=%d turn-ended=%d caption-cleared=%d "
+                  "presence-cleared=%d -> Ready (id=%s)",
+             dropped, push_turn, face_ours, presence_cleared, id);
 }
 #endif
 
@@ -3011,13 +3095,14 @@ static void on_event(cJSON *line)
          * Older servers send only "status", where a finished run is idle too
          * (as agent_status() reads it). */
         const char *code = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "activity_code"));
-        if (!code) {
+        if (!code || !code[0]) {   /* 1.02: "" swallowed the terminal status */
             code = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "status"));
             if (code && (!strcmp(code, "completed") || !strcmp(code, "failed"))) {
                 code = "idle";
             }
         }
         muse_presence_t presence = muse_presence_from_code(code);
+        ESP_LOGI(TAG, "agent.status code=%s presence=%d", code ? code : "-", (int)presence);
         if (presence != MUSE_PRESENCE_UNKNOWN) {
             muse_state_set_presence(presence, cJSON_GetStringValue(cJSON_GetObjectItem(payload, "activity_text")));
         }
@@ -3961,6 +4046,11 @@ static void handle(const cmd_t &cmd)
         photo_attach(cmd.text, cmd.len, cmd.gen);
         break;
 #endif
+    case CMD_PUSH_ACK:
+#if CONFIG_MUSE_BAMBU175
+        push_ack();
+#endif
+        break;
     case CMD_INCOMING:
         if (cmd.gen != s_gen.load()) {
             break;   /* a press came first: the rows stay held, offered again once idle */
@@ -4063,7 +4153,14 @@ static void hatch_task(void *arg)
          * turn or for waking (CMD_WAKE) instead of watching it. A call
          * wakes it too. */
         int wait_ms = call_busy() ? 2
+#if CONFIG_MUSE_BAMBU175
+                      /* 1.08: resting+unconnected must still wake to run
+                       * the auto-reconnect backoff, or one transient drop
+                       * kills screen-off push until a manual wake. */
+                      : !s_connected ? (s_resting ? 5000 : 200)
+#else
                       : !s_connected ? (s_resting ? -1 : 200)
+#endif
                       : s_turn.phase != P_IDLE ? 2
                       : s_resting ? 500 : 20;
         TickType_t wait = wait_ms < 0 ? portMAX_DELAY : pdMS_TO_TICKS(wait_ms);
@@ -4145,6 +4242,20 @@ static void hatch_task(void *arg)
         if (s_resting && s_turn.phase == P_IDLE && !call_busy() && !s_pending.active &&
             !muse_options_waiting()) {
             size_t dma_free = heap_caps_get_free_size(MALLOC_CAP_DMA);
+#if CONFIG_MUSE_BAMBU175
+            /* 1.08: do not drop the chat session while resting -- that
+             * is exactly when a screen-off push must arrive. DMA has
+             * been healthy (36-41K) since the 1.02 stack move; keep a
+             * throttled warning so a relapse is visible in logs. */
+            if (dma_free < 24 * 1024) {
+                static int64_t s_dma_warn_us;
+                if (t - s_dma_warn_us > 60 * 1000000LL) {
+                    s_dma_warn_us = t;
+                    ESP_LOGW(TAG, "1.08 resting DMA free %u (< 24K): keeping chat for screen-off push",
+                             (unsigned)dma_free);
+                }
+            }
+#else
             if (dma_free < 24 * 1024) {
                 ESP_LOGW(TAG, "v57 resting idle with DMA free %u (< 24K): disconnecting chat, "
                          "no auto-reconnect until wake", (unsigned)dma_free);
@@ -4154,6 +4265,7 @@ static void hatch_task(void *arg)
                 s_dma_rest_held = true;
                 continue;
             }
+#endif
         }
         if (t - s_conn.last_rx_us > DEAD_US) {
             drop_connection("server went quiet");
@@ -4329,6 +4441,14 @@ extern "C" void muse_hatch_turn_cancel(void)
     ++s_gen;
     post(CMD_CANCEL, gen);
     drain_out();
+}
+
+extern "C" void muse_hatch_push_ack(void)
+{
+#if CONFIG_MUSE_LINGTTS175
+    muse_lingtts175_stop();   /* the push's speech stops at the tap */
+#endif
+    post(CMD_PUSH_ACK, 0);
 }
 
 extern "C" void muse_hatch_set_resting(bool resting)

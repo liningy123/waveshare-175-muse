@@ -47,9 +47,10 @@
 /*
  * esp_lv_adapter_register_display() with bands of `lines` rows, sent in
  * pieces of up to chunk_bytes, which the panel's SPI bus must take in one
- * transfer. Pieces are whole even numbers of rows. Takes over the panel IO's
- * color-done callback. Call it from the task that set up the bus. NULL if
- * something couldn't be set up.
+ * transfer. Pieces are whole even numbers of rows. On the ROTATE175 board
+ * chunk_bytes is capped at 8 rows (v62: DMA RAM back to the heartbeat).
+ * Takes over the panel IO's color-done callback. Call it from the task
+ * that set up the bus. NULL if something couldn't be set up.
  */
 lv_display_t *muse_lcd_bands_register(esp_lv_adapter_display_config_t cfg, int lines, size_t chunk_bytes);
 
@@ -130,6 +131,16 @@ uint32_t muse_lcd_bands_stack_free(void);
  * True: handled. False: no valid cached frame (partial flush,
  * give-up, direct panel write since the last whole frame) -- the
  * caller falls back to one real full redraw, which re-establishes
- * the cache. Counters log every 10 s as "v60 rotcache: ...".
+ * the cache. Counters log every 10 s as "1.01 rotcache: ...".
  */
 bool muse_lcd_bands_rotate_refresh(void);
+
+/*
+ * v62: microseconds until the next TE present's pixels reach
+ * mid-screen (0: no TE timing), so the UI can extrapolate the
+ * finger position to the moment the frame will actually show.
+ * The present gear is measured, not fixed: whole frames present
+ * every 1 TE period when their measured service fits (60 fps),
+ * else every 2 or 3; a frame is never cut mid-send.
+ */
+int64_t muse_lcd_bands_present_horizon_us(void);

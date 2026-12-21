@@ -19,6 +19,7 @@
 #include "muse_turn_dot.h"
 #if CONFIG_MUSE_ROTATE175
 #include "muse_rotate175.h"
+#include "muse_ui.h"   /* muse_ui_present_whole_frame: gesture/push merge context */
 #include <math.h>
 #endif
 
@@ -67,7 +68,16 @@ static SemaphoreHandle_t s_call_done;
 static void (*s_call)(void *);
 static void *s_call_arg;
 static SemaphoreHandle_t s_chunk_free;   /* internal buffers not on the wire */
-static uint8_t *s_chunk[2];
+/* v62: DMA chunk buffers back to two 8-row buffers on the
+ * ROTATE175 board (register caps chunk_bytes at 8 rows there,
+ * whatever the board passes): v61's 16-row pair took ~15 KB more
+ * internal DMA RAM and starved the cloud heartbeat (dma free
+ * 27K -> 8K, held heartbeats). 8 rows returns that RAM; the cost
+ * is twice the piece count, which the present scheduler's
+ * measured service budget now accounts for honestly instead of
+ * assuming. Other boards keep their two buffers as passed. */
+#define LCD_NCHUNK 2
+static uint8_t *s_chunk[LCD_NCHUNK];
 static size_t s_chunk_bytes;
 static int s_chunks_out;                 /* of the band being sent */
 static bool s_settling;                  /* piece_lost: a late done counts for nothing (under s_lock) */
@@ -177,7 +187,7 @@ static void rotcache_maybe_log(int64_t now)
     }
     if (now - s_rc_log_us < 10000000) return;
     s_rc_log_us = now;
-    ESP_LOGI(TAG, "v60 rotcache: hit %u miss-invalid %u fallback-fullredraw %u "
+    ESP_LOGI(TAG, "1.08 rotcache: hit %u miss-invalid %u fallback-fullredraw %u "
              "dropped-stale-gen %u partial-invalidate %u giveup-invalidate %u "
              "directwrite-invalidate %u buf-ptr alternation violations %u "
              "queue-full-drop %u rot-sent %u suppressed-content %u merged %u",
@@ -323,12 +333,12 @@ static void piece_lost(const char *where, int held)
     UBaseType_t free = uxSemaphoreGetCount(s_chunk_free);
     int owed = 0;
     if (s_owed == 0) {
-        owed = 2 - held - (int)free;
+        owed = LCD_NCHUNK - held - (int)free;
         owed = owed < 0 ? 0 : owed;
     }
     s_owed = owed;
     portEXIT_CRITICAL(&s_lock);
-    while (uxSemaphoreGetCount(s_chunk_free) + owed < 2 && xSemaphoreGive(s_chunk_free) == pdTRUE) {
+    while (uxSemaphoreGetCount(s_chunk_free) + owed < LCD_NCHUNK && xSemaphoreGive(s_chunk_free) == pdTRUE) {
     }
     s_redraw = true;
 #if CONFIG_MUSE_ROTATE175
@@ -336,8 +346,8 @@ static void piece_lost(const char *where, int held)
 #endif
     s_writes++;   /* the panel holds part of something: video's next picture goes whole */
     if (n <= 3 || n % 50 == 0) {
-        ESP_LOGE(TAG, "a piece's done never came back (%s, %d ms): %d in flight, %u of 2 buffers free, %d owed; given "
-                 "up and redrawn (%u so far)", where, PIECE_WAIT_MS, out, (unsigned)free, owed, (unsigned)n);
+        ESP_LOGE(TAG, "a piece's done never came back (%s, %d ms): %d in flight, %u of %d buffers free, %d owed; given "
+                 "up and redrawn (%u so far)", where, PIECE_WAIT_MS, out, (unsigned)free, LCD_NCHUNK, owed, (unsigned)n);
     }
     if (s_band_out) {
         band_failed(s_band_sending);
@@ -372,7 +382,7 @@ static bool take_chunk(const char *where, int held)
 static bool wire_idle(int held)
 {
     int got = 0;
-    for (int i = held; i < 2; i++) {
+    for (int i = held; i < LCD_NCHUNK; i++) {
         if (!take_chunk("waiting for the wire to go idle", held + got)) {
             return false;   /* both buffers are free again */
         }
@@ -402,7 +412,14 @@ static esp_err_t queue_band(lv_display_t *disp, esp_lcd_panel_handle_t panel, in
      * the rest of the scene isn't in it). Drop partial bands and ask
      * LVGL for one full redraw instead; ESP_ERR_NOT_ALLOWED makes the
      * adapter release this flush at once. At phi=0 nothing changes. */
-    if (muse_rotate175_active() && !whole) {
+    /* v62: one present frame for every moving picture. A partial
+     * band while rotated, while a gesture/snap/push card owns the
+     * screen, or while Settings is up (its list scroll included)
+     * is dropped and the whole scene redraws as a single frame for
+     * the TE present scheduler: no multi-band seam can land in two
+     * refreshes. Idle partials (clock, status) keep their small
+     * band, still presented only inside their TE window. */
+    if (!whole && (muse_rotate175_active() || muse_ui_present_whole_frame())) {
         /* v59: content moved under the cached frame; the full redraw
          * queued here re-establishes it. */
         rotcache_invalidate(&s_rc_partial);
@@ -546,8 +563,8 @@ static void flush_wait(lv_display_t *disp)
             /* LVGL's own priority now: above its base (MUSE_UI_PRIORITY) means
              * a higher task waits on a lock it holds. */
             ESP_LOGE(TAG, "a band's flush never finished in %d ms: the send task is %s for %lld ms, %d pieces in flight, "
-                     "%u of 2 buffers free; LVGL at priority %u (%u so far)", FLUSH_WAIT_MS, (const char *)s_send_at,
-                     (long long)ms, s_chunks_out, (unsigned)uxSemaphoreGetCount(s_chunk_free),
+                     "%u of %d buffers free; LVGL at priority %u (%u so far)", FLUSH_WAIT_MS, (const char *)s_send_at,
+                     (long long)ms, s_chunks_out, (unsigned)uxSemaphoreGetCount(s_chunk_free), LCD_NCHUNK,
                      (unsigned)uxTaskPriorityGet(NULL), (unsigned)n);
         }
     }
@@ -624,7 +641,7 @@ static bool te_now(int64_t *fall, int64_t *p, int64_t *scan)
         int64_t now = esp_timer_get_time();
         if (now - s_te_fail_log_us >= 10000000) {
             s_te_fail_log_us = now;
-            ESP_LOGW(TAG, "v60 te_now failing: %u failures, period %lld us blank %lld us last fall %lld us ago",
+            ESP_LOGW(TAG, "1.08 te_now failing: %u failures, period %lld us blank %lld us last fall %lld us ago",
                      (unsigned)s_te_fails, (long long)q, (long long)b,
                      (long long)(f ? now - f : -1));
         }
@@ -794,7 +811,7 @@ static void chase_piece(int64_t f, int64_t p, int64_t scan, int y, int y_end)
         s_chase_slips++;
         if (now - s_chase_slip_log_us >= 10000000) {
             s_chase_slip_log_us = now;
-            ESP_LOGW(TAG, "v60 chase late pieces total %u (counted, not waited)",
+            ESP_LOGW(TAG, "1.08 chase late pieces total %u (counted, not waited)",
                      (unsigned)s_chase_slips);
         }
         /* Rebase to the latest scan that has started. */
@@ -921,23 +938,6 @@ static void te_band(int y1, int y2, size_t bytes, bool rotated)
         s_band_bytes = 0;
     }
 learned:
-#if CONFIG_MUSE_ROTATE175
-    /* v58: rotated full frames lock to 30 fps. A whole 466x466
-     * frame cannot be written inside one 16.7 ms scan; same-board
-     * tear-free projects start on TE and lock 29.5/30 fps so each
-     * frame lands whole in one refresh. Consistent 33 ms pacing
-     * reads smoother than variable 14-30 fps slip stretching. */
-    if (rotated && y1 == 0 && y2 == s_rows) {
-        static int64_t s_rot_frame_start_us;
-        int64_t now = esp_timer_get_time();
-        int64_t earliest = s_rot_frame_start_us + 33333;
-        if (s_rot_frame_start_us && now < earliest) {
-            wait_until_us(earliest);
-            now = esp_timer_get_time();
-        }
-        s_rot_frame_start_us = now;
-    }
-#endif
     if (!s_te_on) {
         return;
     }
@@ -1227,7 +1227,10 @@ bool muse_lcd_bands_rotate_refresh(void)
     if (!s_bands || !s_cols || !s_rows) return false;
     int64_t now = esp_timer_get_time();
     rotcache_maybe_log(now);
-    if (s_last_content_us && now - s_last_content_us < 33000) {
+    /* v62: one TE period of suppression, not two: at a 60 fps
+     * present gear a content frame no longer silences the next
+     * angle frame for a whole extra frame time. */
+    if (s_last_content_us && now - s_last_content_us < 16000) {
         s_rc_suppressed++;   /* content frame in flight carries phi */
         return true;
     }
@@ -1257,6 +1260,586 @@ bool muse_lcd_bands_rotate_refresh(void)
 }
 #endif
 
+#if CONFIG_MUSE_ROTATE175
+/*
+ * v62 TE present scheduler. v61's scheduler aborted a frame
+ * mid-send whenever a piece would start past its scan deadline:
+ * on hardware 99% of frames were cut in half (presented 3242 /
+ * dropped-mid 3211), the top half new, the bottom half old --
+ * far worse than the tear line it meant to prevent, and its
+ * budget never learned because aborted frames were excluded
+ * from learning, so the false ~15 ms budget kept admitting
+ * frames that could not finish. v62 inverts the discipline:
+ *
+ *  - The deadline is judged ONLY before the first piece. A
+ *    frame that misses its window drops whole (or, for LVGL
+ *    content, rolls to the next slot -- dropping content forces
+ *    an expensive full redraw and fed v61's redraw loop).
+ *  - Once the first piece is out, the frame ALWAYS finishes.
+ *    A piece past its scan deadline is sent anyway and counted
+ *    (late-pieces): completeness beats tear-freedom, a tear
+ *    line heals next refresh, a half frame does not.
+ *    dropped-mid (deadline abort after the first piece) has no
+ *    code path left; the counter stays in the log as the
+ *    acceptance criterion: it must read 0 forever. Stops for
+ *    other reasons (LVGL gave the band up, cache invalidated,
+ *    a piece lost on the wire) count as stopped-mid, separately.
+ *  - Budgets learn from the REAL measured service time of every
+ *    frame that went out, late ones included (and stopped ones,
+ *    scaled by the rows actually sent): first piece to last
+ *    piece gone, minus the chase pace waits (so a writer faster
+ *    than the scan is not charged for waiting behind it), plus
+ *    the prefilled first piece's fill. Learning is asymmetric:
+ *    a sample over budget moves it halfway up at once (a late
+ *    frame teaches immediately), under budget it eases down.
+ *  - The gear (TE periods per whole-frame present) is the
+ *    smallest of 1/2/3 the measured service fits, re-judged at
+ *    every frame boundary: a whole frame whose service fits
+ *    one period presents at 60 fps; one that does not honestly
+ *    drops to 30 or 20 fps instead of being cut mid-frame.
+ *    Partial/small bands always take the 1-period window.
+ *    If even gear 3 cannot fit the service, the frame still
+ *    presents whole at gear 3 and late-pieces tells the truth.
+ *
+ * The 10 s present log carries presented/completed (first piece
+ * out / whole frame gone, so the two can be reconciled),
+ * dropped, dropped-mid (must stay 0), stopped-mid, late-pieces,
+ * gear, TE period/blanking, present intervals, the actual
+ * whole-frame duration (first piece to last gone, pace waits
+ * included) avg/min/max, mean service, and the class budgets.
+ * The TE phase lead (300 us) is still the borrowed same-glass
+ * value, uncalibrated on this board.
+ */
+enum { PRES_CLS_WHOLE = 0, PRES_CLS_ROT = 1, PRES_CLS_ROT_SMOOTH = 2, PRES_CLS_PARTIAL = 3 };
+static uint32_t s_pres_presented, s_pres_completed, s_pres_dropped, s_pres_dropped_mid;
+static uint32_t s_pres_stopped_mid, s_pres_late_pieces, s_pres_no_te;
+static int64_t s_pres_last_target;       /* planned start of the last presented frame */
+static int s_pres_last_gear = 2;         /* gear that frame presented at (slot spacing) */
+static int s_pres_gear_whole = 2;        /* TE periods per whole-frame present, latest class */
+/* Service budget per class, us (see header). Priors are honest
+ * upper guesses, not aspirations: whole = PSRAM memcpy + ~13 ms
+ * wire at 80 MHz overlapped; rot adds nearest sampling; smooth
+ * adds edge bilinear. Each starts at gear 2 and learns down to
+ * gear 1 only on measured evidence, or up to gear 3. */
+static int64_t s_pres_budget[3] = { 20000, 24000, 34000 };
+static int64_t s_pres_partial_ns = 45;   /* ns per byte, partial bands */
+static int64_t s_pres_fill_avg;          /* us of fill per whole frame, EWMA */
+static int64_t s_pres_interval_sum, s_pres_interval_min, s_pres_interval_max;
+static uint32_t s_pres_interval_n;
+static int64_t s_pres_dur_sum, s_pres_dur_min, s_pres_dur_max;   /* actual whole-frame duration */
+static int64_t s_pres_service_sum;
+static uint32_t s_pres_dur_n;
+static int64_t s_pres_log_us;
+static uint32_t s_pres_logged_presented, s_pres_logged_dropped, s_pres_logged_mid, s_pres_logged_stopped;
+/* The frame on the wire, for budget learning when the next arrives. */
+static bool s_cur_present_valid;
+static bool s_cur_stopped;               /* stopped mid-frame for a non-deadline reason */
+static int s_cur_class;
+static size_t s_cur_bytes;
+static int64_t s_cur_first_tx, s_cur_fill_us, s_cur_first_fill_us;
+static int64_t s_cur_pace_wait_us;       /* chase pace waits inside this frame */
+static int s_cur_rows_sent, s_cur_rows_total;
+static int64_t s_cur_fall, s_cur_p, s_cur_scan;
+static int s_cur_y1, s_cur_y2;
+
+typedef struct {
+    bool drop;
+    bool chase;          /* whole frame, pieces paced behind the scan */
+    bool timed;          /* TE timing available */
+    int cls;
+    int gear;
+    int64_t target;      /* first piece goes out at this time */
+    int64_t latest;      /* ...and no later than this, or it drops */
+    int64_t scan_start;  /* the scan this present chases / fits behind */
+    int64_t p, scan;
+    int64_t budget;
+} present_plan_t;
+
+static void present_log_maybe(int64_t now, int64_t p, int64_t scan)
+{
+    if (!s_pres_log_us) {
+        s_pres_log_us = now;
+        return;
+    }
+    if (now - s_pres_log_us < 10000000) return;
+    s_pres_log_us = now;
+    if (s_pres_presented == s_pres_logged_presented && s_pres_dropped == s_pres_logged_dropped &&
+        s_pres_dropped_mid == s_pres_logged_mid && s_pres_stopped_mid == s_pres_logged_stopped) {
+        return;   /* nothing presented or dropped: stay quiet */
+    }
+    s_pres_logged_presented = s_pres_presented;
+    s_pres_logged_dropped = s_pres_dropped;
+    s_pres_logged_mid = s_pres_dropped_mid;
+    s_pres_logged_stopped = s_pres_stopped_mid;
+    /* Acceptance: dropped-mid must stay 0 (no deadline abort
+     * after the first piece exists in v62); presented-completed
+     * is at most the frame on the wire. */
+    ESP_LOGI(TAG, "1.08 present: presented %u completed %u dropped %u dropped-mid %u stopped-mid %u "
+             "late-pieces %u no-te %u gear %d period %lld us blank %lld us "
+             "interval avg/min/max %lld/%lld/%lld us dur avg/min/max %lld/%lld/%lld us service-avg %lld us "
+             "budget whole/rot/smooth %lld/%lld/%lld us partial %lld ns/B fill-avg %lld us",
+             (unsigned)s_pres_presented, (unsigned)s_pres_completed, (unsigned)s_pres_dropped,
+             (unsigned)s_pres_dropped_mid, (unsigned)s_pres_stopped_mid,
+             (unsigned)s_pres_late_pieces, (unsigned)s_pres_no_te, s_pres_gear_whole,
+             (long long)p, (long long)(p - scan),
+             (long long)(s_pres_interval_n ? s_pres_interval_sum / s_pres_interval_n : 0),
+             (long long)s_pres_interval_min, (long long)s_pres_interval_max,
+             (long long)(s_pres_dur_n ? s_pres_dur_sum / s_pres_dur_n : 0),
+             (long long)s_pres_dur_min, (long long)s_pres_dur_max,
+             (long long)(s_pres_dur_n ? s_pres_service_sum / s_pres_dur_n : 0),
+             (long long)s_pres_budget[PRES_CLS_WHOLE], (long long)s_pres_budget[PRES_CLS_ROT],
+             (long long)s_pres_budget[PRES_CLS_ROT_SMOOTH], (long long)s_pres_partial_ns,
+             (long long)s_pres_fill_avg);
+    s_pres_interval_sum = s_pres_interval_min = s_pres_interval_max = 0;
+    s_pres_interval_n = 0;
+    s_pres_dur_sum = s_pres_dur_min = s_pres_dur_max = s_pres_service_sum = 0;
+    s_pres_dur_n = 0;
+}
+
+/* Learn from the frame before, whatever happened to it: a late
+ * frame's real service time is exactly the evidence v61 threw
+ * away. s_piece_end is when its last sent piece left the wire
+ * (the ISR stamps every piece, so a stopped frame still has a
+ * true end). Service = duration - pace waits + first fill. A
+ * stopped frame's sample is scaled by rows sent, and only if
+ * at least a quarter of it went out. */
+static void present_learn_previous(void)
+{
+    if (!s_cur_present_valid) return;
+    s_cur_present_valid = false;
+    int64_t end = s_piece_end;
+    if (s_cur_first_tx <= 0 || end <= s_cur_first_tx) return;
+    int64_t dur = end - s_cur_first_tx;                 /* actual duration, pace waits in */
+    int64_t service = dur - s_cur_pace_wait_us + s_cur_first_fill_us;
+    if (service < 0) service = 0;
+    if (s_cur_p) {
+        te_done(&s_te_ui, s_cur_y1, s_cur_y2, s_cur_first_tx, dur,
+                s_cur_fall, s_cur_p, s_cur_scan);
+    }
+    if (!s_cur_stopped) {
+        s_pres_completed++;
+        if (s_cur_class != PRES_CLS_PARTIAL && dur <= 200000) {
+            s_pres_dur_sum += dur;
+            if (!s_pres_dur_min || dur < s_pres_dur_min) s_pres_dur_min = dur;
+            if (dur > s_pres_dur_max) s_pres_dur_max = dur;
+            s_pres_service_sum += service;
+            s_pres_dur_n++;
+        }
+    } else {
+        if (s_cur_rows_total <= 0 || s_cur_rows_sent * 4 < s_cur_rows_total) return;
+        service = service * s_cur_rows_total / s_cur_rows_sent;
+        dur = dur * s_cur_rows_total / s_cur_rows_sent;
+    }
+    if (service <= 0 || service > 200000) return;
+    if (s_cur_class == PRES_CLS_PARTIAL) {
+        if (s_cur_bytes && !s_cur_stopped) {
+            int64_t ns = service * 1000 / (int64_t)s_cur_bytes;
+            ns = ns < 15 ? 15 : ns > 200 ? 200 : ns;
+            /* Fast up, slow down, as the class budgets. */
+            s_pres_partial_ns += ns > s_pres_partial_ns ? (ns - s_pres_partial_ns) / 2
+                                                         : (ns - s_pres_partial_ns) / 8;
+            if (s_pres_partial_ns < 15) s_pres_partial_ns = 15;
+        }
+        return;
+    }
+    int64_t b = s_pres_budget[s_cur_class];
+    b += service > b ? (service - b) / 2 : (service - b) / 8;
+    s_pres_budget[s_cur_class] = b < 6000 ? 6000 : b > 80000 ? 80000 : b;
+    if (s_cur_fill_us > 0 && !s_cur_stopped) {
+        s_pres_fill_avg = s_pres_fill_avg ? (s_pres_fill_avg * 3 + s_cur_fill_us) / 4 : s_cur_fill_us;
+    }
+}
+
+static int64_t ceil_div_pos(int64_t a, int64_t b)
+{
+    return a <= 0 ? a / b : (a + b - 1) / b;
+}
+
+/* Decide when (or whether) this frame presents. No waiting here:
+ * the caller prefills the first piece, then waits for target. */
+static void present_plan(const band_t *b, bool whole, bool rot_on, bool rot_smooth, size_t bytes,
+                         present_plan_t *plan)
+{
+    int64_t now = esp_timer_get_time();
+    memset(plan, 0, sizeof(*plan));
+    plan->cls = !whole ? PRES_CLS_PARTIAL
+                : rot_on ? (rot_smooth ? PRES_CLS_ROT_SMOOTH : PRES_CLS_ROT) : PRES_CLS_WHOLE;
+    plan->budget = whole ? s_pres_budget[plan->cls]
+                         : 600 + (int64_t)bytes * s_pres_partial_ns / 1000;
+    plan->target = now;
+    plan->latest = now + TE_WAIT_MAX_US;
+    int64_t fall, p, scan;
+    if (!s_te_on || !s_te_glass || !te_now(&fall, &p, &scan) || p <= 0) {
+        s_pres_no_te++;   /* panel asleep / TE not settled: present untimed, never drop */
+        return;
+    }
+    plan->timed = true;
+    plan->p = p;
+    plan->scan = scan;
+    present_log_maybe(now, p, scan);
+    bool idle = !s_pres_last_target || now - s_pres_last_target > 4 * p;
+    if (whole) {
+        /* Gear from the measured service, judged at this frame
+         * boundary (never mid-frame): the smallest of 1/2/3 TE
+         * periods it fits with a small margin. Gear 1 is the
+         * 60 fps present; a class that cannot fit it honestly
+         * presents at 30/20 fps. Even past gear 3 the frame
+         * presents whole -- late pieces are counted, not cut. */
+        plan->gear = plan->budget <= p - 300 ? 1 : plan->budget <= 2 * p - 300 ? 2 : 3;
+        s_pres_gear_whole = plan->gear;
+        plan->chase = true;
+        int64_t span = plan->gear * p - plan->budget - CHASE_BEHIND_US - 500;
+        if (span > CHASE_SPAN_US) span = CHASE_SPAN_US;
+        if (span < 1000) span = 1000;   /* overfull gear: a narrow window, never a drop */
+        int64_t k, target;
+        if (idle) {
+            /* Re-anchor at rest: the next TE cycle whose window
+             * has not closed. */
+            k = ceil_div_pos(now - span - CHASE_BEHIND_US - fall, p);
+            if (k < 0) k = 0;
+            target = fall + k * p + CHASE_BEHIND_US;
+        } else {
+            /* One gear spacing after the last present (the wider
+             * of the two gears, so a downgrade never overlaps the
+             * frame before), snapped to the actual TE grid. */
+            int spacing = plan->gear > s_pres_last_gear ? plan->gear : s_pres_last_gear;
+            int64_t want = s_pres_last_target + spacing * p;
+            k = (want - CHASE_BEHIND_US - fall + p / 2) / p;
+            if (k < 0) k = 0;
+            target = fall + k * p + CHASE_BEHIND_US;
+            if (now > target + span) {
+                if (b->rot_only) {
+                    /* A stale angle frame: drop it whole, the
+                     * next 16 ms tick queues a fresher phi. This
+                     * is a pre-first-piece drop, the only kind
+                     * the deadline may cause. */
+                    plan->drop = true;
+                    return;
+                }
+                /* LVGL content missed its slot (the producer was
+                 * slower than the gear): roll to the next slot
+                 * and present this scene there. Dropping it
+                 * would force a full redraw -- the loop that
+                 * held v61 at ~11 fps. */
+                k = ceil_div_pos(now - span - CHASE_BEHIND_US - fall, p);
+                if (k < 0) k = 0;
+                target = fall + k * p + CHASE_BEHIND_US;
+            }
+        }
+        plan->target = target;
+        plan->latest = target + span;
+        plan->scan_start = fall + k * p;
+        return;
+    }
+    /* Partial band: the start_behind window for its first row,
+     * always one TE period (60 fps for small frames). */
+    plan->gear = 1;
+    int n = b->y2 - b->y1;
+    int64_t ry = scan * b->y1 / s_rows, scan_n = scan * n / s_rows;
+    int64_t w_lo = (int64_t)(bytes / 2) * LCD_WIRE_FLOOR_NS_PX / 1000;
+    int64_t w_hi = plan->budget * 115 / 100 + 400;
+    int64_t bmin = scan_n - w_lo + TE_MARGIN_US;
+    if (bmin < TE_BEHIND_MIN_US) bmin = TE_BEHIND_MIN_US;
+    int64_t bmax = p + scan_n - w_hi - TE_MARGIN_US;
+    if (bmax > p - TE_NEXT_GAP_US) bmax = p - TE_NEXT_GAP_US;
+    if (bmin > bmax) {
+        /* No tear-free window at this size: present whole behind
+         * the scan at its first row in the next cycle and let
+         * late-pieces count what it costs. v61 dropped it and
+         * forced a whole redraw, which cost far more. */
+        bmin = TE_BEHIND_MIN_US;
+        bmax = p - TE_NEXT_GAP_US;
+    }
+    /* The latest cycle whose window has opened. */
+    int64_t k = (now - ry - bmin - fall) / p;
+    if (now - ry - bmin - fall < 0) k--;
+    int64_t w0 = fall + k * p + ry + bmin, w1 = fall + k * p + ry + bmax;
+    if (now > w1) {
+        /* Missed this cycle's window: take the next cycle's
+         * (wait at most one period), never drop. */
+        k++;
+        w0 += p;
+        w1 += p;
+    }
+    plan->target = now > w0 ? now : w0;
+    plan->latest = w1;
+    plan->scan_start = fall + k * p;
+}
+
+/* How long until the next present's pixels reach mid-screen, for
+ * finger-position extrapolation in the UI (0: no TE timing). */
+int64_t muse_lcd_bands_present_horizon_us(void)
+{
+    int64_t fall, p, scan;
+    if (!s_te_on || !s_te_glass || !te_now(&fall, &p, &scan) || p <= 0) return 0;
+    int64_t now = esp_timer_get_time();
+    int64_t next = fall + CHASE_BEHIND_US;
+    while (next < now) next += p;
+    if (s_pres_last_target) {
+        int64_t gear_next = s_pres_last_target + s_pres_gear_whole * p;
+        if (gear_next > next && gear_next - now < 2 * p) next = gear_next;
+    }
+    int64_t horizon = next - now + scan / 2;
+    return horizon > 45000 ? 45000 : horizon;
+}
+#else
+int64_t muse_lcd_bands_present_horizon_us(void)
+{
+    return 0;
+}
+#endif
+
+#if CONFIG_MUSE_ROTATE175
+/* Fill one piece into chunk *k (claiming the LVGL/cache buffer
+ * against a give-up first). False: the buffer is no longer ours;
+ * the caller returns the chunk and stops, as the old loop did. */
+static bool present_fill_piece(const band_t *b, const rotate_t *rot, size_t row, int y, int h, int k,
+                               int64_t *fill_us)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool mine = b->rot_only || b->gen == s_band_gen;
+    s_band_copying = mine;
+    portEXIT_CRITICAL(&s_lock);
+    if (!mine) return false;
+    if (b->rot_only && b->cache_gen != s_cache_gen) {
+        s_band_copying = false;
+        s_rc_stale++;
+        return false;
+    }
+    int64_t t0 = esp_timer_get_time();
+    if (rot->on) {
+        rotate_piece(rot, (const uint16_t *)b->data, (uint16_t *)s_chunk[k], y, h);
+    } else {
+        memcpy(s_chunk[k], b->data + (size_t)(y - b->y1) * row, (size_t)h * row);
+    }
+    *fill_us += esp_timer_get_time() - t0;
+    s_band_copying = false;
+    if (!b->rot_only && b->gen != s_band_gen) return false;
+    if (b->rot_only && b->cache_gen != s_cache_gen) {
+        s_rc_stale++;
+        return false;
+    }
+    return true;
+}
+
+/*
+ * v62: one frame through the TE present scheduler. The first
+ * piece is prefilled before the window opens, so the present
+ * starts on its TE phase, not one fill later. Fill of each next
+ * piece overlaps the wire time of the one before (8-row chunks
+ * again, DMA RAM returned; esp_lcd's tx_color serialises
+ * command+colour per piece and acquiring the bus with a piece
+ * in flight is the documented lost-handover hang, so wire_idle
+ * stays and queue depth is one by API, not by choice).
+ * The scan deadline may only drop the frame BEFORE its first
+ * piece; after that every piece goes out, late ones counted.
+ */
+static void send_band_pieces(const band_t *b, int *k)
+{
+    size_t row = (size_t)(b->x2 - b->x1) * 2;
+    size_t bytes = row * (size_t)(b->y2 - b->y1);
+    s_writes++;
+    present_learn_previous();
+    rotate_t rot = rotate_snapshot();
+    bool whole = b->x1 == 0 && b->y1 == 0 && b->x2 == s_cols && b->y2 == s_rows;
+    rot.on = rot.on && whole;
+    present_plan_t plan;
+    SEND_AT("present scheduler");
+    present_plan(b, whole, rot.on, rot.smooth, bytes, &plan);
+    int rows = (int)(s_chunk_bytes / row) & ~1;
+    if (rows < 2) rows = 2;
+    s_chunks_out = (b->y2 - b->y1 + rows - 1) / rows;
+    if (plan.drop) {
+        s_pres_dropped++;
+        portENTER_CRITICAL(&s_lock);
+        s_chunks_out = 0;
+        portEXIT_CRITICAL(&s_lock);
+        if (!b->rot_only) {
+            s_redraw = true;   /* LVGL redraws the latest scene whole */
+            fail_band(b);
+        }
+        return;
+    }
+    bool one_window = whole;
+    if (one_window) {
+        int x1 = b->x1 + s_gap_x, x2 = b->x2 - 1 + s_gap_x;
+        int y1 = b->y1 + s_gap_y, y2 = b->y2 - 1 + s_gap_y;
+        if (esp_lcd_panel_io_tx_param(s_io, QSPI_CMD(0x2A), (uint8_t[]){ x1 >> 8, x1, x2 >> 8, x2 }, 4) != ESP_OK ||
+            esp_lcd_panel_io_tx_param(s_io, QSPI_CMD(0x2B), (uint8_t[]){ y1 >> 8, y1, y2 >> 8, y2 }, 4) != ESP_OK) {
+            s_pres_dropped++;   /* before the first piece: a whole-frame drop */
+            fail_band(b);
+            return;
+        }
+    }
+    s_cur_class = plan.cls;
+    s_cur_bytes = bytes;
+    s_cur_first_tx = 0;
+    s_cur_fill_us = 0;
+    s_cur_first_fill_us = 0;
+    s_cur_pace_wait_us = 0;
+    s_cur_rows_sent = 0;
+    s_cur_rows_total = b->y2 - b->y1;
+    s_cur_stopped = false;
+    s_cur_fall = plan.scan_start;
+    s_cur_p = plan.timed ? plan.p : 0;
+    s_cur_scan = plan.scan;
+    s_cur_y1 = b->y1;
+    s_cur_y2 = b->y2;
+    s_cur_present_valid = false;
+    bool sent_any = false;
+    bool stopped_counted = false;
+    for (int y = b->y1; y < b->y2; y += rows) {
+        int h = b->y2 - y < rows ? b->y2 - y : rows;
+        SEND_AT("waiting for a free buffer");
+        if (!take_chunk("a band's piece", 0)) {
+            /* A piece was lost on the wire (piece_lost ran): a
+             * hardware stop, not a deadline abort. */
+            if (sent_any && !stopped_counted) s_pres_stopped_mid++;
+            s_cur_stopped = true;
+            return;
+        }
+        int64_t fill_before = s_cur_fill_us;
+        if (!present_fill_piece(b, &rot, row, y, h, *k, &s_cur_fill_us)) {
+            /* Given up / cache moved on: drain the piece on the
+             * wire so no ISR is left owing, then stop unread.
+             * After the first piece this is stopped-mid (the
+             * buffer is no longer ours to read, so finishing is
+             * impossible); the partial service still teaches the
+             * budget, scaled, at the next frame. */
+            xSemaphoreGive(s_chunk_free);
+            wire_idle(0);
+            portENTER_CRITICAL(&s_lock);
+            s_chunks_out = 0;
+            portEXIT_CRITICAL(&s_lock);
+            if (sent_any) {
+                if (!stopped_counted) s_pres_stopped_mid++;
+                s_cur_stopped = true;   /* keep valid: learn from it */
+            } else {
+                s_pres_dropped++;
+                s_cur_present_valid = false;
+            }
+            return;
+        }
+        if (!sent_any) s_cur_first_fill_us = s_cur_fill_us - fill_before;
+        if (!sent_any) {
+            /* Prefilled: wait for the TE window, then go at once.
+             * Woken past the window's latest start, a rot frame
+             * drops whole (fresher phi next tick); LVGL content
+             * rolls to the next slot instead of forcing a full
+             * redraw. Either way this is before the first piece:
+             * the only place a deadline may drop a frame. */
+            SEND_AT("waiting for the TE present window");
+            for (int rolls = 0;; rolls++) {
+                if (plan.target > esp_timer_get_time()) wait_until_us(plan.target);
+                if (!plan.timed || esp_timer_get_time() <= plan.latest) break;
+                if (b->rot_only || rolls >= 3) {
+                    if (b->rot_only) {
+                        xSemaphoreGive(s_chunk_free);
+                        portENTER_CRITICAL(&s_lock);
+                        s_chunks_out = 0;
+                        portEXIT_CRITICAL(&s_lock);
+                        s_pres_dropped++;
+                        s_cur_present_valid = false;
+                        return;
+                    }
+                    break;   /* woken late three slots running: present now, whole */
+                }
+                int64_t step = plan.gear * plan.p;
+                plan.target += step;
+                plan.latest += step;
+                plan.scan_start += step;
+                s_cur_fall = plan.scan_start;
+            }
+        } else if (!wire_idle(1)) {
+            if (!stopped_counted) s_pres_stopped_mid++;
+            s_cur_stopped = true;
+            return;
+        }
+        /* Scan deadline for this piece: whole frames chase behind
+         * the scan (start after it passes the piece's last row,
+         * finish before the next scan reaches its first); partial
+         * bands finish before the next scan reaches their last.
+         * Before the first piece, missing it drops the frame
+         * whole. After the first piece there is NO abort: the
+         * piece goes out late and is counted. */
+        if (plan.timed) {
+            int64_t wire_est = (int64_t)h * (int64_t)row * 28 / 1000 + 80;
+            int64_t now = esp_timer_get_time();
+            int64_t deadline = plan.chase
+                ? plan.scan_start + plan.p + plan.scan * y / s_rows - wire_est - 200
+                : plan.scan_start + plan.p + plan.scan * b->y2 / s_rows - wire_est - 400;
+            int64_t pace = plan.chase ? plan.scan_start + plan.scan * (y + h) / s_rows + CHASE_PIECE_US : now;
+            int64_t start_at = now > pace ? now : pace;
+            if (!sent_any && start_at > deadline) {
+                /* Would meet the scan and nothing is out yet:
+                 * drop whole, redraw at the next window. */
+                xSemaphoreGive(s_chunk_free);
+                portENTER_CRITICAL(&s_lock);
+                s_chunks_out = 0;
+                portEXIT_CRITICAL(&s_lock);
+                s_cur_present_valid = false;
+                s_pres_dropped++;
+                if (!b->rot_only) {
+                    s_redraw = true;
+                    fail_band(b);
+                }
+                return;
+            }
+            if (pace > now) {
+                wait_until_us(pace);
+                s_cur_pace_wait_us += esp_timer_get_time() - now;
+            }
+            if (esp_timer_get_time() > deadline) {
+                s_pres_late_pieces++;   /* sent late, on purpose: completeness first */
+            }
+        }
+        SEND_AT("in esp_lcd_panel_draw_bitmap");
+        int64_t tx_at = esp_timer_get_time();
+        esp_err_t err = one_window
+            ? esp_lcd_panel_io_tx_color(s_io, QSPI_PIXELS(y == b->y1 ? 0x2C : 0x3C), s_chunk[*k], (size_t)h * row)
+            : esp_lcd_panel_draw_bitmap(s_panel, b->x1, y, b->x2, y + h, s_chunk[*k]);
+        if (!sent_any) {
+            sent_any = true;
+            s_cur_first_tx = tx_at;
+            s_cur_present_valid = true;
+            /* Slot spacing and intervals are whole-frame notions;
+             * a partial band between two whole frames must not
+             * push the next whole present out. */
+            if (whole && s_pres_last_target && plan.timed) {
+                int64_t interval = plan.target - s_pres_last_target;
+                if (interval > 0 && interval < 200000) {
+                    s_pres_interval_sum += interval;
+                    if (!s_pres_interval_min || interval < s_pres_interval_min) s_pres_interval_min = interval;
+                    if (interval > s_pres_interval_max) s_pres_interval_max = interval;
+                    s_pres_interval_n++;
+                }
+            }
+            if (whole && plan.timed) {
+                s_pres_last_target = plan.target;
+                s_pres_last_gear = plan.gear;
+            }
+            s_pres_presented++;
+        }
+        if (err != ESP_OK) {
+            /* The transfer itself failed: the frame cannot be
+             * completed as drawn. Counted once, as stopped-mid,
+             * and its partial service still teaches the budget. */
+            if (!stopped_counted) {
+                s_pres_stopped_mid++;
+                stopped_counted = true;
+            }
+            s_cur_stopped = true;
+            xSemaphoreGive(s_chunk_free);
+            if (chunk_done()) {
+                fail_band(b);
+            }
+        } else {
+            s_cur_rows_sent += h;
+        }
+        *k = (*k + 1) % LCD_NCHUNK;
+    }
+}
+#else
 static void send_band_pieces(const band_t *b, int *k)
 {
     size_t row = (size_t)(b->x2 - b->x1) * 2;
@@ -1379,6 +1962,8 @@ static void send_band_pieces(const band_t *b, int *k)
     }
 }
 
+#endif
+
 /*
  * The send task's stack. Everything run on the panel runs here: LVGL's bands, a video frame or windows with their
  * fill (the conversion, the subtitles, the call controls and stats overlays, the ring and the dot, the shadow
@@ -1427,6 +2012,18 @@ lv_display_t *muse_lcd_bands_register(esp_lv_adapter_display_config_t cfg, int l
 {
     s_panel = cfg.panel;
     s_io = cfg.panel_io;
+#if CONFIG_MUSE_ROTATE175
+    /* v62: cap the DMA chunks at 8 rows on this board whatever
+     * the board file passes (v61 passed 16): the pair returns
+     * ~15 KB of internal DMA RAM to the cloud heartbeat. The
+     * panel IO's max_transfer_sz may stay larger; smaller
+     * transfers are always legal. */
+    if (cfg.profile.hor_res > 0) {
+        size_t cap = (size_t)cfg.profile.hor_res * 8 * 2;
+        if (chunk_bytes > cap) chunk_bytes = cap;
+    }
+    ESP_LOGI(TAG, "1.08 lcd chunks: %d x %u bytes (8-row cap)", LCD_NCHUNK, (unsigned)chunk_bytes);
+#endif
     s_chunk_bytes = chunk_bytes;
     if (xTaskGetCoreID(xTaskGetCurrentTaskHandle()) != MUSE_UI_CORE) {
         ESP_LOGE(TAG, "not pinned to core %d: the panel's SPI interrupt can strand the send task", MUSE_UI_CORE);
@@ -1434,14 +2031,23 @@ lv_display_t *muse_lcd_bands_register(esp_lv_adapter_display_config_t cfg, int l
     s_bands = xQueueCreate(2, sizeof(band_t));
     s_call_lock = xSemaphoreCreateMutex();
     s_call_done = xSemaphoreCreateBinary();
-    s_chunk_free = xSemaphoreCreateCounting(2, 2);
+    s_chunk_free = xSemaphoreCreateCounting(LCD_NCHUNK, LCD_NCHUNK);
     s_band_done = xSemaphoreCreateBinary();
     /* 16-byte aligned: video fills them with the S3's SIMD stores (muse_lcd_bands_frame). */
-    s_chunk[0] = heap_caps_aligned_alloc(16, chunk_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    s_chunk[1] = heap_caps_aligned_alloc(16, chunk_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (!s_bands || !s_call_lock || !s_call_done || !s_chunk_free || !s_band_done || !s_chunk[0] || !s_chunk[1] ||
+    bool chunks_ok = true;
+    for (int i = 0; i < LCD_NCHUNK; i++) {
+        s_chunk[i] = heap_caps_aligned_alloc(16, chunk_bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        chunks_ok = chunks_ok && s_chunk[i] != NULL;
+    }
+    if (!s_bands || !s_call_lock || !s_call_done || !s_chunk_free || !s_band_done || !chunks_ok ||
+#if CONFIG_MUSE_STACKS_IN_PSRAM
+        xTaskCreatePinnedToCoreWithCaps(send_bands, "lcd_send", LCD_SEND_STACK, NULL, MUSE_UI_PRIORITY + 1,
+                                        &s_send_task, MUSE_UI_CORE,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {   /* 1.02 */
+#else
         xTaskCreatePinnedToCore(send_bands, "lcd_send", LCD_SEND_STACK, NULL, MUSE_UI_PRIORITY + 1, &s_send_task,
                                 MUSE_UI_CORE) != pdPASS) {
+#endif
         return NULL;
     }
     const esp_lcd_panel_io_callbacks_t io_cbs = { .on_color_trans_done = on_chunk_sent };

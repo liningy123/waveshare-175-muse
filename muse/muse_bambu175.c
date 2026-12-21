@@ -1514,7 +1514,8 @@ void muse_bambu175_start(void)
     nvs_load();
     sd_config();
     /* 12 KB stack (was 8): cover download+decode runs here too. */
-    xTaskCreatePinnedToCore(poll_task, "bambu_poll", 12288, NULL, 3, NULL, 0);
+    xTaskCreatePinnedToCoreWithCaps(poll_task, "bambu_poll", 12288, NULL, 3, NULL, 0,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);   /* 1.02: +12K internal */
 }
 
 #endif /* CONFIG_MUSE_BAMBU175 */
