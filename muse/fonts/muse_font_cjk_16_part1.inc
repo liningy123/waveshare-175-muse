@@ -24,7 +24,7 @@
 #define MUSE_FONT_CJK_16 1
 #endif
 
-#if MUSE_FONT_CJK_16
+/* split-file: original '#if MUSE_FONT_CJK_16' guard (always 1) moved out; conditionals cannot span #include files */
 
 /*-----------------
  *    BITMAPS
