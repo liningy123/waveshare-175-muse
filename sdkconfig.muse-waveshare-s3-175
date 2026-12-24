@@ -27,6 +27,7 @@ CONFIG_MUSE_REALTIME_VOICE_IDLE_S=120
 CONFIG_MUSE_ROTATE175=y
 CONFIG_LV_USE_FONT_COMPRESSED=y
 # CJK captions: Noto Sans SC Medium 16px 4bpp anti-aliased (SIL OFL 1.1).
+CONFIG_MUSE_CJK_FONT=y
 CONFIG_MUSE_CJK_FONT_NOTO=y
 # Touch follow: LVGL refresh/indev read 8ms on this board; the TE present
 # scheduler still paces the panel.

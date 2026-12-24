@@ -126,6 +126,24 @@ tap Settings > About > Wireless update.
 - No third-party watch-face artwork is included; the watch face in
   this tree is original.
 
+## 授权说明（中文）
+
+- **字体**：本仓库默认中文字体为 **Noto Sans SC**（思源黑体简体中文，
+  Medium 16px 子集），采用 **SIL Open Font License 1.1（OFL）**，
+  免费公开、可自由使用与再分发；OFL 许可全文随仓库附在
+  `muse/fonts/LICENSE-noto-cjk.txt`。其余字体（Montserrat / Unifont /
+  Twemoji 子集）按各自许可，文本同在 `muse/fonts/LICENSE-*.txt`。
+  仓库不含任何商业/专有字体（如 MiSans），也不含字体源文件（TTF/OTF）。
+- **表盘**：本仓库的息屏表盘（`muse/muse_watch175_face.c`）为本项目
+  原创的极简表盘，不含任何第三方表盘代码或美术素材；作者私人版本中
+  使用的第三方表盘未随本仓库发布，也不在此授权范围内。
+- **主源码**：Apache License 2.0（见 `LICENSE`），基于
+  facebookincubator/muse-gadget-sdk，原版权声明保留。
+- **LingTTS**：核心为预编译组件，**非开源**，按 LingTTS Community
+  License 1.0 分发（见 `licenses/`），商用需向其厂商取得商业授权。
+  因此本仓库整体为「Apache-2.0 主源码 + LingTTS 社区许可预编译
+  组件」，并非完全开源。
+
 ## Disclaimer
 
 Personal project, no warranty. Flashing custom firmware can brick the
