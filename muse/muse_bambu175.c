@@ -45,7 +45,7 @@
 static const char *TAG = "bambu175";
 
 #define NVS_NS "bambu175"
-#define DEFAULT_HOST "192.168.1.100:8123"  /* placeholder: set your Home Assistant host in Settings or /bambu.txt on SD */
+#define DEFAULT_HOST "192.168.1.100:8123"  /* placeholder: set your HA host in Settings / bambu.txt */
 #define POLL_S 15
 /* v13: when HA is unreachable the poll interval backs off 15 -> 30 ->
  * 60 s (cap; ning: 5 min would feel dead, 1 min is enough). Any
@@ -214,6 +214,13 @@ void muse_bambu175_set_token(const char *token)
  * enough to read this one file (never formatting it), then unmount. */
 static void sd_config(void)
 {
+    /* 1.11: host/token live in NVS (bambu175) once imported; the TF
+     * card is only a first-time import path, so a stale card can no
+     * longer overwrite the stored config on every boot. */
+    if (s_token[0]) {
+        ESP_LOGI(TAG, "config from NVS, SD import skipped");
+        return;
+    }
     FILE *f = fopen("/sdcard/bambu.txt", "r");
     sdmmc_card_t *card = NULL;
     if (!f) {

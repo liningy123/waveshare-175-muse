@@ -39,6 +39,9 @@ bool muse_ui_settings_open(void);   /* Settings page is showing (v60: rotation n
  * snap, Settings, push image, volume swipe): present it as one
  * whole frame through the TE scheduler. Any task. */
 bool muse_ui_present_whole_frame(void);
+/* Settings pull/push slide (drag or snap) is moving: freeze the
+ * scene, lock the present gear, cheapen rotate fill. Any task. */
+bool muse_ui_settings_sliding(void);
 
 /* From any task: the brightness a running app asks for, 1 to 100, or 0 for
  * the person's own setting again. */
@@ -140,7 +143,9 @@ void muse_ui_camera_hint(bool visible);
 #if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_BAMBU175
 /* Notification overlay card (wg1200.notify / display.notify), callable from any task.
  * Wakes the screen, shows title + wrapped message + "Tap to dismiss" footer,
- * and auto-dismisses after duration_s seconds (0 = stay until tapped). */
+ * and auto-dismisses after duration_s seconds (0 = stay until tapped).
+ * On the round screen it chirps every 2.5 s for as long as the card is
+ * up (quiet while read aloud or in a call); a tap stops both. */
 bool muse_ui_notify_show(const char *title, const char *message, int duration_s);
 void muse_ui_notify_hide(void);
 #endif
@@ -149,11 +154,23 @@ void muse_ui_notify_hide(void);
 bool muse_ui_clock175_enabled(void);
 void muse_ui_clock175_set_enabled(bool on);
 bool muse_ui_clock175_showing(void);
-int muse_ui_clock175_style(void);   /* 0 B1 sundial, 1 B2 obsidian */
+int muse_ui_clock175_style(void);   /* always 0: the minimal face */
 void muse_ui_clock175_set_style(int style);
 bool muse_ui_clock175_plugged_always(void);
 void muse_ui_clock175_set_plugged_always(bool on);
+/* 1.19: battery true-dark double-tap wake, default off. On keeps
+ * touch scanning (and LVGL/CPU up) while dark: standby is much
+ * shorter, which the Settings note says out loud. */
+bool muse_ui_clock175_battery_double_tap(void);
+void muse_ui_clock175_set_battery_double_tap(bool on);
 void muse_ui_clock175_preview(void);
+/* 1.16 foreground-memory release for local TTS: any task asks, the
+ * LVGL frame tick frees the full-screen picture buffer and drops
+ * image-cache entries between draws. Request returns false when
+ * nothing is resident (no wait needed); poll done() with a
+ * timeout, then speak either way. */
+bool muse_ui_clock175_release_request(void);
+bool muse_ui_clock175_release_done(void);
 #endif
 
 /* Bench testing, from any task: streams the screen over USB serial. */

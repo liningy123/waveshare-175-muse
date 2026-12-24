@@ -632,3 +632,119 @@ void muse_text_sentence_case(char *s)
         start = false;
     }
 }
+
+/* 1.20: see muse_text.h. Case-insensitive prefix match of marker at p. */
+static bool sys_prefix(const char *p, const char *marker)
+{
+    while (*marker) {
+        char a = *p++, b = *marker++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+/* Tail markers: a system segment starts here and runs to the end. */
+static const char *const SYS_TAIL[] = {
+    "[usage]", "[system]", "[context]", "[instructions]", "[instruction]",
+    "[developer]", "[tool]", "[tool_result]", "[tool_use]", "[function_call]",
+    "[subagent", "[begin external content", "[begin user context",
+    "<system-reminder>", "[system-reminder]",
+};
+
+/* Fence lines removed whole, text after them stays. */
+static const char *const SYS_FENCE[] = {
+    "[end external content", "[end user context",
+};
+
+/* System lines dropped whole when they start a line (after blanks) and
+ * the marker is followed by '=', ':', blank or end of line. */
+static const char *const SYS_LINE[] = {
+    "context_tokens", "input_tokens", "output_tokens", "total_tokens",
+    "cache_read_input_tokens", "cache_creation_input_tokens",
+    "choices shown", "embed_token", "hatch_widget",
+    "tool_result", "tool_use",
+};
+
+void muse_text_strip_system(char *s)
+{
+    if (!s) return;
+    /* [[hatch_widget:...]] spans: remove, keep what follows. An
+     * unclosed span is a system tail: cut there. */
+    char *marker;
+    while ((marker = strstr(s, "[[hatch_widget:")) != NULL) {
+        char *end = strstr(marker, "]]");
+        if (!end) {
+            *marker = '\0';
+            break;
+        }
+        memmove(marker, end + 2, strlen(end + 2) + 1);
+    }
+    /* [END ...] fence lines. */
+    for (char *p = s; *p;) {
+        char *line = p;
+        while (*p == ' ' || *p == '\t') p++;
+        bool fence = false;
+        for (size_t i = 0; i < sizeof(SYS_FENCE) / sizeof(SYS_FENCE[0]); i++) {
+            fence = fence || sys_prefix(p, SYS_FENCE[i]);
+        }
+        char *nl = strchr(line, '\n');
+        if (fence) {
+            if (nl) memmove(line, nl + 1, strlen(nl + 1) + 1);
+            else *line = '\0';
+            p = line;
+        } else {
+            p = nl ? nl + 1 : line + strlen(line);
+        }
+    }
+    /* Earliest tail marker cuts the rest. A marker glued to a word
+     * character ("my[system]") is prose, not a system segment. */
+    for (char *p = s; *p; p++) {
+        if (*p != '[' && *p != '<') continue;
+        if (p > s) {
+            unsigned char before = (unsigned char)p[-1];
+            if ((before >= 'a' && before <= 'z') || (before >= 'A' && before <= 'Z') ||
+                (before >= '0' && before <= '9') || before == '_') {
+                continue;
+            }
+        }
+        for (size_t i = 0; i < sizeof(SYS_TAIL) / sizeof(SYS_TAIL[0]); i++) {
+            if (sys_prefix(p, SYS_TAIL[i])) {
+                *p = '\0';
+                p = s + strlen(s);   /* done: p++ ends the scan */
+                break;
+            }
+        }
+        if (!*p) break;
+    }
+    /* Known system lines, whole. */
+    for (char *p = s; *p;) {
+        char *line = p;
+        while (*p == ' ' || *p == '\t') p++;
+        bool drop = false;
+        for (size_t i = 0; i < sizeof(SYS_LINE) / sizeof(SYS_LINE[0]) && !drop; i++) {
+            if (!sys_prefix(p, SYS_LINE[i])) continue;
+            char after = p[strlen(SYS_LINE[i])];
+            drop = after == '=' || after == ':' || after == ' ' ||
+                   after == '\t' || after == '\r' || after == '\n' || !after;
+        }
+        char *nl = strchr(line, '\n');
+        if (drop) {
+            if (nl) memmove(line, nl + 1, strlen(nl + 1) + 1);
+            else *line = '\0';
+            p = line;
+        } else {
+            p = nl ? nl + 1 : line + strlen(line);
+        }
+    }
+    size_t n = strlen(s);
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) {
+        s[--n] = '\0';
+    }
+}
+
+void muse_text_strip_usage(char *s)
+{
+    muse_text_strip_system(s);
+}

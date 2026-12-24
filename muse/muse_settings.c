@@ -46,6 +46,7 @@ static struct {
     uint8_t mic_gain;
     uint8_t brightness;
     uint16_t sleep_s;
+    uint16_t notify_s;    /* push card time on screen: 30 / 60 / 120 */
     bool sleep_charged;   /* Display > Sleep when charged: true = Always (the default), false = Never */
     uint8_t talk;       /* muse_talk_mode_t */
     bool haptics;       /* the motor's buzz at the talk threshold */
@@ -64,6 +65,7 @@ static struct {
     .mic_gain = MUSE_MIC_GAIN_TUNED,
     .brightness = 100,
     .sleep_s = 120,   /* desk and dev boards: 2 min */
+    .notify_s = 30,
     .sleep_charged = true,
     .talk = MUSE_TALK_BUTTON,   /* "Button only" by default; boards without the choice ignore it */
     .haptics = true,
@@ -217,6 +219,10 @@ esp_err_t muse_settings_init(void)
 #endif
     load_u8("bright", &s.brightness);
     nvs_get_u16(s_nvs, "sleep_s", &s.sleep_s);
+    nvs_get_u16(s_nvs, "notify_s", &s.notify_s);
+    if (s.notify_s != 30 && s.notify_s != 60 && s.notify_s != 120) {
+        s.notify_s = 30;
+    }
     if (nvs_get_u8(s_nvs, "sleep_chg", &b) == ESP_OK) {
         s.sleep_charged = b != 0;
     }
@@ -339,6 +345,7 @@ bool muse_settings_speaker_on(void) { return s.speaker_on; }
 int muse_settings_mic_gain(void) { return s.mic_gain; }
 int muse_settings_brightness(void) { return s.brightness; }
 int muse_settings_sleep_s(void) { return s.sleep_s; }
+int muse_settings_notify_s(void) { return s.notify_s; }
 bool muse_settings_sleep_when_charged(void) { return s.sleep_charged; }
 muse_talk_mode_t muse_settings_talk_mode(void) { return (muse_talk_mode_t)s.talk; }
 bool muse_settings_haptics(void) { return s.haptics; }
@@ -594,6 +601,15 @@ void muse_settings_set_sleep_s(int secs)
     nvs_set_u16(s_nvs, "sleep_s", s.sleep_s);
     nvs_commit(s_nvs);
     notify(MUSE_SETTING_SLEEP);
+}
+
+/* Device-local (no protocol field), so no listener hears it: the
+ * next push card polls it (muse_chat_session.cpp, main/app.c). */
+void muse_settings_set_notify_s(int secs)
+{
+    s.notify_s = (secs == 60 || secs == 120) ? (uint16_t)secs : 30;
+    nvs_set_u16(s_nvs, "notify_s", s.notify_s);
+    nvs_commit(s_nvs);
 }
 
 /* Device-local (no protocol field), so no listener hears it. */

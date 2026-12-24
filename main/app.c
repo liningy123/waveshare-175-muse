@@ -4572,9 +4572,9 @@ static cJSON *refuse_vm_change_if_bound(void) {
 
 #if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_BAMBU175
 /* display.notify (wg1200.notify on that board): wake the screen with a
- * text card. On the round screen (v35) the card chirps up to 4 times
- * until tapped (muse_ui_notify_show); no image download, so none of
- * display.draw_file's allocation path is involved. */
+ * text card. On the round screen (v35) the card chirps while it is up
+ * until tapped or it expires (muse_ui_notify_show); no image download,
+ * so none of display.draw_file's allocation path is involved. */
 static cJSON *wg1200_notify_command(cJSON *params) {
     cJSON *msg_item = params ? cJSON_GetObjectItem(params, "message") : NULL;
     if (!cJSON_IsString(msg_item) || !msg_item->valuestring || !msg_item->valuestring[0]) {
@@ -4601,11 +4601,9 @@ static cJSON *wg1200_notify_command(cJSON *params) {
         beep_ms = beep_item->valueint;
     }
 
-#if CONFIG_MUSE_BAMBU175
-    int duration_s = 30;   /* v39: auto-dismiss after 30 s (tap closes sooner) */
-#else
-    int duration_s = 30;
-#endif
+    /* No duration_s given: Settings > Display > Notification time
+     * (30 s default); an explicit duration_s still wins. */
+    int duration_s = muse_settings_notify_s();
     cJSON *dur_item = params ? cJSON_GetObjectItem(params, "duration_s") : NULL;
     if (dur_item && !cJSON_IsNull(dur_item)) {
         if (!cJSON_IsNumber(dur_item) || dur_item->valueint < 0 || dur_item->valueint > 3600) {

@@ -14,3 +14,6 @@ bambu.txt
 .DS_Store
 __pycache__/
 *.log
+update.bin
+*.a
+*local*

@@ -365,7 +365,7 @@ if(CONFIG_MUSE_ENABLED)
         list(APPEND srcs "muse_sd175.c")   # SD music + photo frame (Waveshare 1.75)
     endif()
     if(CONFIG_MUSE_BAMBU175)
-        list(APPEND srcs "muse_bambu175.c")   # Bambu printer page (Waveshare 1.75)
+        list(APPEND srcs "muse_bambu175.c" "muse_ota175.c")   # Bambu printer page + LAN OTA (Waveshare 1.75)
         list(APPEND srcs "muse_watch175_face.c")  # original minimal watch face
     endif()
     if(CONFIG_MUSE_ROTATE175)

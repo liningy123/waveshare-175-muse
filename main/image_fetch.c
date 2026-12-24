@@ -945,9 +945,25 @@ static void fetch_task(void *arg) {
     log_memory("image download end");
     f->done(&result, f->user);
     free(f->url);
+#if CONFIG_MUSE_BAMBU175
+    /* 1.20: on this board the VM path was created WithCaps (PSRAM
+     * stack, see start()); a plain vTaskDelete() frees neither its
+     * stack nor its TCB (helper_task.h), leaking 6 KB per pushed
+     * image. The URL path is a plain xTaskCreate and must keep the
+     * plain delete. Read f->vm before freeing f. */
+    bool vm_task = f->vm;
+#endif
     free(f);
     atomic_store(&s_busy, false);
+#if CONFIG_MUSE_BAMBU175
+    if (vm_task) {
+        vTaskDeleteWithCaps(NULL);
+    } else {
+        vTaskDelete(NULL);
+    }
+#else
     vTaskDelete(NULL);
+#endif
 }
 
 // GET /fs/raw/ and the path, without its leading slashes, percent-encoded

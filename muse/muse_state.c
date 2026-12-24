@@ -153,6 +153,9 @@ static void set_caption(int64_t until_us, const char *fmt, va_list ap)
     if (shown != buf) {
         strlcpy(buf, shown, sizeof(buf));
     }
+    /* 1.20 red line, second filter at the caption entrance: no system
+     * English segment is shown, whatever path the text took. */
+    muse_text_strip_system(buf);
     muse_text_to_caption(buf, sizeof(buf));   /* replies have curly quotes and dashes */
 
     portENTER_CRITICAL(&s_lock);
@@ -231,6 +234,7 @@ void muse_state_set_presence(muse_presence_t presence, const char *text)
             }
         }
     }
+    muse_text_strip_system(label);   /* 1.20 red line */
     muse_text_to_label(label, sizeof(label));   /* the state label's font: no emoji, stand-ins for curly quotes */
 
     portENTER_CRITICAL(&s_lock);

@@ -221,6 +221,17 @@ static lv_obj_t *s_face;
  * overlay pulled down from the top edge, over whichever of the two
  * pages is showing, and pushed back up by its bottom handle. */
 static bool s_settings_open;
+static bool s_settings_closing;   /* 1.17: close slide running; whole-frame present held to the end */
+/* Settings slide layer (pull/push drag + snap animation): while set,
+ * the scene under/over the overlay is frozen like a phone shade --
+ * avatar/chrome/settings ticks stop invalidating, partial flushes
+ * are dropped without a redraw (muse_lcd_bands queue_band), each
+ * y move invalidates the whole screen once so LVGL renders the
+ * scene once per presented frame (not partial-then-whole), the
+ * present gear locks to 2 and rotate fill drops to nearest.
+ * Volatile: read from the LCD send task (present_plan/fill). */
+static volatile bool s_settings_sliding;
+static bool s_cells_valid;        /* avatar cell cache (defined state; see invalidate_muse) */
 static volatile int64_t s_present_anim_until_us;   /* v61: a snap/slide animation owns the screen until then */
 /* v17: phone-like paging is a custom drag (on_page_drag below), not
  * the tileview's native scroll: native scroll + snap + the dynamic
@@ -703,9 +714,39 @@ static bool s_image_dirty;
  * muse_ui_image_draw) and chirp up to 4 times, 4 s apart, until he taps the
  * image / talks / a call or menu takes the screen (all hide the image, which
  * clears s_alert_on). The image stays up and the screen is kept awake while
- * unconfirmed, capped at 10 min so an unattended board still sleeps. */
+ * unconfirmed, capped at 10 min so an unattended board still sleeps.
+ *
+ * A push card (muse_ui_notify_show) chirps for as long as the card is
+ * up instead (ning: sound and display for the same span, a tap stops
+ * both): one chirp every 2.5 s until the card's expiry
+ * (s_alert_chirp_until_us, which follows the expiry when TTS rolls it
+ * forward in notify_sync), the tap / hide / expiry that clears
+ * s_alert_on, or the same 10 min cap. While the push is being read
+ * aloud, a reply is speaking, ning is talking, or a call is on, the
+ * chirp waits (alert_quiet) and resumes once quiet if the card is
+ * still up -- it never talks over speech or a call. */
 static atomic_bool s_alert_on;
 static atomic_uint s_alert_gen;
+/* esp_timer us the chirps run to; 0: the image alert's 4 chirps. */
+static _Atomic int64_t s_alert_chirp_until_us;
+static bool alert_quiet(void)
+{
+    if (muse_voice_in_call()) {
+        return true;   /* a call: no chirping at all */
+    }
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    if (muse_call_active()) {
+        return true;
+    }
+#endif
+#if CONFIG_MUSE_LINGTTS175
+    if (muse_lingtts175_speaking()) {
+        return true;   /* the push (or a reply) is being read aloud */
+    }
+#endif
+    muse_mode_t m = muse_state_mode(NULL);
+    return m == MUSE_MODE_SPEAKING || m == MUSE_MODE_LISTENING;
+}
 static void alert_task(void *arg)
 {
     (void)arg;
@@ -718,29 +759,41 @@ static void alert_task(void *arg)
         }
         seen = gen;
         int64_t start = esp_timer_get_time();
-        for (int i = 0; i < 4 && atomic_load(&s_alert_on) && atomic_load(&s_alert_gen) == gen; i++) {
-            muse_state_poke();   /* full brightness while alerting */
-            muse_audio_chirp(1);
-            for (int t = 0; t < 20 && atomic_load(&s_alert_on) && atomic_load(&s_alert_gen) == gen; t++) {
-                vTaskDelay(pdMS_TO_TICKS(200));
-            }
-        }
-        /* Unconfirmed: keep the picture lit (poke), up to 10 min. */
+        int64_t next_chirp_us = start;   /* the first chirp at once */
+        int chirps = 0;
         while (atomic_load(&s_alert_on) && atomic_load(&s_alert_gen) == gen &&
                esp_timer_get_time() - start < 600LL * 1000000LL) {
-            muse_state_poke();
-            vTaskDelay(pdMS_TO_TICKS(1000));   /* v39: notice card expiry (30 s) promptly */
+            muse_state_poke();   /* full brightness while alerting */
+            int64_t until_us = atomic_load(&s_alert_chirp_until_us);
+            int64_t now = esp_timer_get_time();
+            bool want = until_us ? now < until_us : chirps < 4;
+            if (want && now >= next_chirp_us && !alert_quiet()) {
+                muse_audio_chirp(1);
+                chirps++;
+                next_chirp_us = esp_timer_get_time() +
+                                (until_us ? 2500000LL : 4000000LL);
+            }
+            /* 200 ms: notice a tap, the card's expiry, and speech
+             * ending (chirps resume) promptly. While quiet the due
+             * chirp simply stays due, so it sounds as soon as the
+             * reading / call ends and the card is still up. */
+            vTaskDelay(pdMS_TO_TICKS(200));
         }
     }
 }
-static void alert_start(void)
+static void alert_start_until(int64_t chirp_until_us)
 {
     static atomic_bool started;
+    atomic_store(&s_alert_chirp_until_us, chirp_until_us);
     atomic_fetch_add(&s_alert_gen, 1);
     atomic_store(&s_alert_on, true);
     if (!atomic_exchange(&started, true)) {
         xTaskCreate(alert_task, "img_alert", 4096, NULL, 3, NULL);
     }
+}
+static void alert_start(void)
+{
+    alert_start_until(0);   /* an attention image: 4 chirps, as before */
 }
 #endif
 static bool s_ready;
@@ -810,15 +863,59 @@ static muse_mode_t s_last_epaper_pose = MUSE_MODE_COUNT;
 /* Settings overlay (v14, see s_settings_open): slide down over the
  * current page, slide back up to it. The tileview never moves, so
  * closing returns to the page it was opened from. */
+static void settings_slide_set(bool on)
+{
+    if (s_settings_sliding == on) return;
+    s_settings_sliding = on;
+    ESP_LOGI(TAG, "settings slide %s y=%d free PSRAM %u largest %u",
+             on ? "begin" : "end", s_settings ? lv_obj_get_y(s_settings) : 0,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+}
+
 static void settings_overlay_y(void *obj, int32_t y)
 {
+    if (y == lv_obj_get_y(obj)) return;
     lv_obj_set_y(obj, y);
+    /* One whole-screen invalid area: LVGL renders the scene once.
+     * The old/new overlay areas alone could flush as partials,
+     * which the whole-frame present drops and redraws whole --
+     * two scene renders per presented frame, uneven intervals. */
+    lv_obj_invalidate(lv_screen_active());
+}
+
+/* Snap-open finished: unfreeze and repaint whole once, which also
+ * restores edge-bilinear rotate fill (nearest only while sliding). */
+static void settings_overlay_opened(lv_anim_t *anim)
+{
+    (void)anim;
+    settings_slide_set(false);
+    lv_obj_invalidate(lv_screen_active());
 }
 
 static void settings_overlay_hidden(lv_anim_t *anim)
 {
     lv_obj_add_flag(anim->var, LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_y(anim->var, 0);
+    s_settings_closing = false;
+    settings_slide_set(false);   /* final whole redraw below is the sharp settle frame */
+    /* 1.20: the slide is over and the overlay is hidden, so now --
+     * not mid-animation, while the sub-page is still on screen --
+     * go home, which drops the open sub-page chain (50-90 KB of
+     * LVGL objects) instead of keeping it resident until the next
+     * open. Reopening mid-slide cancels this callback, so a
+     * half-closed Settings the user pulls back keeps its page. */
+    muse_settings_ui_go_home();
+    /* 1.17 (ning: lower half kept flashing after leaving Settings):
+     * the avatar only invalidates changed cells while covered, so
+     * the two frame buffers held different lower halves and partial
+     * presents alternated them. Force one whole-screen redraw with
+     * the cell cache invalidated: both buffers realign at once. */
+    s_cells_valid = false;
+    lv_obj_invalidate(lv_screen_active());
+    ESP_LOGI(TAG, "1.17 settings exit: full redraw, free PSRAM %u largest %u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
 }
 
 /* v22: show the overlay ready to be dragged/slid in, at y = -s_h
@@ -829,6 +926,7 @@ static void settings_overlay_prepare(void)
         s_settings_return = s_tv ? lv_tileview_get_tile_active(s_tv) : s_face;
     }
     s_settings_open = true;
+    s_settings_closing = false;
     lv_anim_delete(s_settings, settings_overlay_y);
     if (lv_obj_has_flag(s_settings, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_remove_flag(s_settings, LV_OBJ_FLAG_HIDDEN);
@@ -850,6 +948,10 @@ static void settings_overlay_open(void)
     s_setdrag_claimed = false;
     if (s_settings_open && !lv_obj_has_flag(s_settings, LV_OBJ_FLAG_HIDDEN) &&
         lv_obj_get_y(s_settings) == 0) {
+        if (s_settings_sliding) {   /* drag released already at the top */
+            settings_slide_set(false);
+            lv_obj_invalidate(lv_screen_active());
+        }
         return;   /* already fully open */
     }
     settings_overlay_prepare();
@@ -867,7 +969,11 @@ static void settings_overlay_open(void)
         s_present_anim_until_us = esp_timer_get_time() +
             (140 + (-y) * 220 / (s_h > 0 ? s_h : 466) + 60) * 1000;
         lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+        lv_anim_set_completed_cb(&anim, settings_overlay_opened);
+        settings_slide_set(true);
         lv_anim_start(&anim);
+    } else {
+        settings_slide_set(false);
     }
     update_tileview_swipe();
     s_shown_page = -1;
@@ -881,6 +987,7 @@ static void settings_overlay_close(bool animate)
     s_setdrag_claimed = false;
     if (!s_settings_open && lv_obj_has_flag(s_settings, LV_OBJ_FLAG_HIDDEN)) return;
     s_settings_open = false;
+    s_settings_closing = true;   /* 1.17: present protection must not lapse mid-slide */
     /* Back to the page it was opened from, even if something moved
      * the tileview under the overlay meanwhile. (Callers heading
      * elsewhere -- muse_ui_show_face, muse_ui_goto -- set their tile
@@ -902,10 +1009,21 @@ static void settings_overlay_close(bool animate)
             (140 + (y + s_h) * 220 / (s_h > 0 ? s_h : 466) + 60) * 1000;
         lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
         lv_anim_set_completed_cb(&anim, settings_overlay_hidden);
+        settings_slide_set(true);
         lv_anim_start(&anim);
     } else {
         lv_obj_add_flag(s_settings, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_y(s_settings, 0);
+        s_settings_closing = false;
+        settings_slide_set(false);
+        /* Whole-frame protection through the settle redraw below,
+         * as the animated path's +60 ms tail already gives. */
+        s_present_anim_until_us = esp_timer_get_time() + 120000;
+        /* 1.20: already hidden (no slide to wait for): same
+         * sub-page drop as settings_overlay_hidden(). */
+        muse_settings_ui_go_home();
+        s_cells_valid = false;   /* 1.17: same buffer realign as the animated exit */
+        lv_obj_invalidate(lv_screen_active());
     }
     update_tileview_swipe();
     s_shown_page = -1;
@@ -1245,6 +1363,7 @@ static void settings_drag_tick(void)
         } else {
             lv_anim_delete(s_settings, settings_overlay_y);   /* grab a snap */
         }
+        settings_slide_set(true);   /* freeze the scene for the whole drag */
         ESP_LOGI(TAG, "settings drag claimed %s dy=%d", s_setdrag_opening ? "open" : "close", dy);
         /* v26: opening anchors the panel's bottom EDGE to the finger
          * (y = finger_y - s_h), the phone shade / LVGL native-scroll
@@ -1280,7 +1399,7 @@ static void settings_drag_tick(void)
     if (y < -s_h) y = -s_h;
     if (y > 0) y = 0;
     if (y != lv_obj_get_y(s_settings)) {
-        lv_obj_set_y(s_settings, y);   /* 1:1 with the finger, no idle invalidates */
+        settings_overlay_y(s_settings, y);   /* 1:1 with the finger, one whole render */
     }
 }
 
@@ -1412,7 +1531,7 @@ static bool s_avatar_visible;
 #endif
 static uint16_t *s_cells;       /* each cell's colour as last invalidated */
 static uint16_t *s_cell_row;    /* one screen row of Muse */
-static bool s_cells_valid;
+/* s_cells_valid is declared with the settings overlay state above. */
 
 static lv_result_t muse_dec_info(lv_image_decoder_t *dec, lv_image_decoder_dsc_t *dsc, lv_image_header_t *header)
 {
@@ -1833,14 +1952,7 @@ static const lv_font_t *caption_font(void)
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
     static lv_font_t font;
     if (!font.get_glyph_dsc) {
-#if CONFIG_MUSE_CJK_FONT_MISANS
-        /* 1.01 (ning): dialogue subtitles larger -- Montserrat 20 base
-         * on MiSans 20's line, not unscii-16 with 20 px CJK glyphs
-         * squeezed into a 16 px line. */
-        font = lv_font_montserrat_20;
-#else
         font = lv_font_unscii_16;
-#endif
 #if CONFIG_MUSE_EMOJI
         font.fallback = &muse_font_emoji_16;
 #endif
@@ -3298,16 +3410,97 @@ static void build_screen(void)
 }
 
 
+#if CONFIG_MUSE_BAMBU175
+/* 1.19 (ning: double-tap only, single tap must not wake): shared
+ * detector for the screen-off clock and the true-dark cover.
+ * Two short taps, first release -> second press 80-400 ms, finger
+ * must lift between them, each press <=350 ms, slide >24 px or a
+ * long press invalidates, taps within 60 px of each other. Wake is
+ * reported on the second release, so the overlay still owns that
+ * release and nothing underneath gets tapped. */
+static struct {
+    int64_t down_us, first_release_us;
+    int32_t down_x, down_y, first_x, first_y;
+    bool down, have_first, second, invalid;
+} s_dtap;
+static bool double_tap_feed(lv_event_code_t code, const char *where)
+{
+    int64_t now = esp_timer_get_time();
+    lv_point_t pt = { 0, 0 };
+    lv_indev_t *indev = lv_indev_active();
+    if (indev) lv_indev_get_point(indev, &pt);
+    if (code == LV_EVENT_PRESSED) {
+        int64_t gap = now - s_dtap.first_release_us;
+        s_dtap.second = s_dtap.have_first && gap >= 80000 && gap <= 400000 &&
+                        abs(pt.x - s_dtap.first_x) <= 60 &&
+                        abs(pt.y - s_dtap.first_y) <= 60;
+        if (s_dtap.have_first && !s_dtap.second) s_dtap.have_first = false;
+        s_dtap.down = true;
+        s_dtap.invalid = false;
+        s_dtap.down_us = now;
+        s_dtap.down_x = pt.x;
+        s_dtap.down_y = pt.y;
+        return false;
+    }
+    if (code == LV_EVENT_PRESSING) {
+        if (s_dtap.down && (abs(pt.x - s_dtap.down_x) > 24 ||
+                            abs(pt.y - s_dtap.down_y) > 24 ||
+                            now - s_dtap.down_us > 350000)) {
+            s_dtap.invalid = true;
+        }
+        return false;
+    }
+    if (code != LV_EVENT_RELEASED && code != LV_EVENT_PRESS_LOST) return false;
+    bool was_down = s_dtap.down;
+    s_dtap.down = false;
+    if (!was_down || code == LV_EVENT_PRESS_LOST || s_dtap.invalid ||
+        now - s_dtap.down_us > 350000 ||
+        abs(pt.x - s_dtap.down_x) > 24 || abs(pt.y - s_dtap.down_y) > 24) {
+        s_dtap.have_first = false;
+        s_dtap.second = false;
+        return false;
+    }
+    if (s_dtap.second) {
+        s_dtap.have_first = false;
+        s_dtap.second = false;
+        ESP_LOGI(TAG, "wake: double-tap state=%s plugged=%d", where,
+                 muse_state_power().usb ? 1 : 0);
+        return true;
+    }
+    s_dtap.have_first = true;
+    s_dtap.first_release_us = now;
+    s_dtap.first_x = pt.x;
+    s_dtap.first_y = pt.y;
+    return false;
+}
+#endif
+
 static void on_cover_event(lv_event_t *e)
 {
+#if CONFIG_MUSE_BAMBU175
+    /* 1.19: true dark wakes on double-tap only (plugged, or battery
+     * with the opt-in switch keeping touch scanning). Single tap,
+     * long press and slides stay dark. */
+    if (muse_state_asleep()) {
+        if (double_tap_feed(lv_event_get_code(e), "cover")) {
+            muse_state_set_asleep(false);
+            lv_obj_set_style_bg_opa(s_cover, LV_OPA_TRANSP, 0);
+            lv_obj_add_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED ||
+        lv_event_get_code(e) == LV_EVENT_PRESS_LOST) {
+        lv_obj_add_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
+    }
+#else
     if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
-        /* Wake on touch; keep the (now clear) cover until release so the tap
-         * doesn't land on whatever is underneath. */
         muse_state_set_asleep(false);
         lv_obj_set_style_bg_opa(s_cover, LV_OPA_TRANSP, 0);
     } else if (!muse_state_asleep()) {
         lv_obj_add_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
     }
+#endif
 }
 
 /* With the display lock held. */
@@ -3558,6 +3751,10 @@ static void notify_sync(void)
         esp_timer_get_time() >= s_notify_expire_us &&
         muse_lingtts175_speaking()) {
         s_notify_expire_us = esp_timer_get_time() + 5000000LL;
+        /* The chirps follow the rolled expiry: quiet while the push
+         * is read aloud, sounding again after it if the card is
+         * still up (alert_task). */
+        atomic_store(&s_alert_chirp_until_us, s_notify_expire_us);
     }
 #endif
     if (s_notify_active && s_notify_expire_us > 0 && esp_timer_get_time() >= s_notify_expire_us) {
@@ -4422,6 +4619,7 @@ static void build_overlays(void)
     lv_obj_set_style_bg_color(s_cover, lv_color_black(), 0);
     lv_obj_add_flag(s_cover, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_event_cb(s_cover, on_cover_event, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_cover, on_cover_event, LV_EVENT_PRESSING, NULL);
     lv_obj_add_event_cb(s_cover, on_cover_event, LV_EVENT_RELEASED, NULL);
     lv_obj_add_event_cb(s_cover, on_cover_event, LV_EVENT_PRESS_LOST, NULL);
 #if CONFIG_MUSE_BAMBU175
@@ -4493,6 +4691,15 @@ bool muse_ui_settings_open(void)
 #endif
 }
 
+bool muse_ui_settings_sliding(void)
+{
+#if CONFIG_MUSE_BAMBU175
+    return s_settings_sliding;
+#else
+    return false;
+#endif
+}
+
 /* v61: a moving picture (pull-down, page drag, snap animation,
  * Settings up with its list scroll, push/alert image, volume
  * swipe) presents as one whole frame through the TE scheduler:
@@ -4501,7 +4708,8 @@ bool muse_ui_settings_open(void)
 bool muse_ui_present_whole_frame(void)
 {
 #if CONFIG_MUSE_BAMBU175
-    return s_setdrag_claimed || s_drag_claimed || s_settings_open ||
+    return s_setdrag_claimed || s_drag_claimed || s_settings_open || s_settings_closing ||
+           s_settings_sliding ||
            atomic_load(&s_alert_on) || s_image_dsc.data != NULL ||
            s_volume_swiping || esp_timer_get_time() < s_present_anim_until_us;
 #else
@@ -4547,11 +4755,16 @@ static bool passcode_busy(void)
  */
 static lv_obj_t *s_clock;
 /* Original minimal watch face (muse_watch175_face.c), written for
- * this open-source release. One style, no third-party artwork. */
+ * this open-source release. One style, no third-party code or
+ * artwork: time, date, a weather text line (Open-Meteo data, see
+ * below) and battery, drawn with LVGL primitives only. The
+ * watch175 data partition is kept in the partition table for
+ * layout compatibility with existing devices but is not read. */
 #define CLOCK_STYLES 1
 static int s_clock_wx_code = -1;
 static int s_clock_wx_temp, s_clock_wx_low, s_clock_wx_high, s_clock_wx_hum;
 static bool s_clock_wx_valid;
+static void clock175_img_release(void);
 static bool s_clock_shown, s_clock_wake_hold;
 static bool s_clock_enabled = true, s_clock_loaded;
 /* v46 (ning): plugged-in always-on switch (default on) + the face
@@ -4559,13 +4772,33 @@ static bool s_clock_enabled = true, s_clock_loaded;
  * in with always-on. Preview: picking a style flashes it full
  * screen so the tap visibly does something. */
 static bool s_clock_plugged_always = true;
+static bool s_clock_battery_dtap;   /* 1.19: default off (power) */
 static int64_t s_clock_sleep_since_us, s_clock_unplugged_since_us;
 static bool s_clock_expired;
 static int64_t s_clock_preview_until_us;
-static int s_clock_style;
+static int s_clock_style;   /* always 0 = the minimal face */
 static char s_clock_wx_text[48];
 static SemaphoreHandle_t s_clock_wx_mux;
 static int64_t s_clock_last_key = -1;
+/* 1.16 pre-TTS foreground release: the TTS worker is not the LVGL
+ * task, so it only raises this flag; frame_tick_body (LVGL task)
+ * does the actual free/cache-drop between draws. (In the author's
+ * build this also returned the weather face's decoded icon and
+ * asset mmap; this tree's face holds neither, so only the 1.20
+ * full-screen picture is released.) */
+static atomic_bool s_clock_release_req;
+
+/* 1.16 memory trace (ning: foreground-only loading): one line at
+ * weather-face enter/exit, back-to-main and pre-TTS, so a hardware
+ * log shows exactly what the face holds and returns. */
+static void clock175_log_psram(const char *where)
+{
+    ESP_LOGI(TAG, "clock175 mem %s: free PSRAM %u largest %u (style %d shown %d)",
+             where,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+             s_clock_style, s_clock_shown ? 1 : 0);
+}
 
 bool muse_ui_clock175_enabled(void)
 {
@@ -4576,8 +4809,9 @@ bool muse_ui_clock175_enabled(void)
             uint8_t v;
             if (nvs_get_u8(h, "on", &v) == ESP_OK) s_clock_enabled = v != 0;
             if (nvs_get_u8(h, "plug", &v) == ESP_OK) s_clock_plugged_always = v != 0;
-            /* One face style now; older stored style values all
-             * migrate to it. */
+            if (nvs_get_u8(h, "dtbat", &v) == ESP_OK) s_clock_battery_dtap = v != 0;
+            /* One face style in this tree; older stored style
+             * values (style3/style2/style) all migrate to it. */
             if (nvs_get_u8(h, "style3", &v) == ESP_OK && v < CLOCK_STYLES) {
                 s_clock_style = v;
             } else if (nvs_get_u8(h, "style2", &v) == ESP_OK && v < 5) {
@@ -4625,6 +4859,26 @@ void muse_ui_clock175_set_plugged_always(bool on)
     ESP_LOGI(TAG, "clock175: plugged always-on %s", on ? "on" : "off");
 }
 
+bool muse_ui_clock175_battery_double_tap(void)
+{
+    (void)muse_ui_clock175_enabled();
+    return s_clock_battery_dtap;
+}
+
+void muse_ui_clock175_set_battery_double_tap(bool on)
+{
+    (void)muse_ui_clock175_enabled();
+    s_clock_battery_dtap = on;
+    nvs_handle_t h;
+    if (nvs_open("clock175", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "dtbat", on ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGI(TAG, "clock175: battery double-tap %s%s", on ? "on" : "off",
+             on ? " (touch keeps scanning while dark, standby much shorter)" : "");
+}
+
 int muse_ui_clock175_style(void)
 {
     (void)muse_ui_clock175_enabled();
@@ -4657,6 +4911,7 @@ void muse_ui_clock175_preview(void)
     lv_obj_invalidate(s_clock);
     lv_obj_move_foreground(s_clock);
     ESP_LOGI(TAG, "clock175: preview style %d", s_clock_style);
+    clock175_log_psram("enter preview");
 }
 
 bool muse_ui_clock175_showing(void)
@@ -4672,19 +4927,77 @@ static void on_clock_event(lv_event_t *e)
         s_clock_preview_until_us = 0;
         s_clock_shown = false;
         lv_obj_add_flag(s_clock, LV_OBJ_FLAG_HIDDEN);
-    } else if (code == LV_EVENT_PRESSED) {
-        /* Wake, but keep the overlay up until the finger lifts so
-         * the release cannot land on the speaker/mic underneath
-         * (the sleep cover's trick). */
-        s_clock_wake_hold = true;
-        muse_state_set_asleep(false);
+        clock175_img_release();
+    } else if (muse_state_asleep()) {
+        /* 1.19: screen-off clock wakes on double-tap only; the
+         * detector reports on the second release, overlay still up,
+         * so that release cannot land underneath. */
+        if (double_tap_feed(code, "clock")) {
+            s_clock_wake_hold = true;
+            muse_state_set_asleep(false);
+            s_clock_wake_hold = false;
+            s_clock_shown = false;
+            lv_obj_add_flag(s_clock, LV_OBJ_FLAG_HIDDEN);
+            clock175_img_release();
+        }
     } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         s_clock_wake_hold = false;
         if (!muse_state_asleep() && s_clock) {
             s_clock_shown = false;
             lv_obj_add_flag(s_clock, LV_OBJ_FLAG_HIDDEN);
-            }
+            clock175_img_release();
+        }
     }
+}
+
+/* This tree's face holds no decoded assets, so there is nothing
+ * to return on hide; kept as the single hide-path hook the clock
+ * event handler calls. */
+static void clock175_img_release(void)
+{
+}
+
+/* 1.16: any task (the TTS worker before it allocates its arenas).
+ * True when something is resident and the caller should wait for
+ * muse_ui_clock175_release_done(); false when there is nothing to
+ * return, so speech is not delayed a frame for nothing.
+ * 1.20: the full-screen picture counts as resident -- its
+ * 434 KB buffer used to stay until tapped away, squeezing the
+ * next long TTS sentence into captions only. Speech starting
+ * takes the picture down (clock175_release_poll); the next pushed
+ * image reallocates the buffer in muse_ui_image_draw(). */
+bool muse_ui_clock175_release_request(void)
+{
+    if (!s_image_buf) return false;
+    atomic_store(&s_clock_release_req, true);
+    return true;
+}
+bool muse_ui_clock175_release_done(void)
+{
+    return !atomic_load(&s_clock_release_req);
+}
+/* Frame tick (LVGL task): service the pre-TTS request between
+ * draws. Also drops image-cache entries for the avatar face
+ * descriptors -- cache only; the avatar stays foreground. With
+ * the image cache disabled this costs nothing; if it is ever
+ * enabled, raw RGB565 re-decode is a re-reference, not a JPEG
+ * decode, so no visible stall is expected.
+ * 1.20: the full-screen picture is the exception -- TTS starting
+ * hides and frees it (434 KB) through the same image_hide_locked()
+ * as a tap, so object/descriptor/buffer/alert state stay
+ * consistent and the next image rebuilds from scratch. */
+static void clock175_release_poll(void)
+{
+    if (!atomic_exchange(&s_clock_release_req, false)) return;
+    if (s_image_buf) {
+        lv_image_cache_drop(&s_image_dsc);   /* before the pixels go */
+        image_hide_locked();
+        ESP_LOGI(TAG, "1.20 pre-TTS: picture released, free PSRAM %u largest %u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    }
+    lv_image_cache_drop(&s_face_bg_dsc);
+    lv_image_cache_drop(&s_face_plain_dsc);
 }
 
 static void on_clock_draw(lv_event_t *e)
@@ -4726,6 +5039,7 @@ static void build_clock175(void)
     lv_obj_remove_flag(s_clock, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_flag(s_clock, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_event_cb(s_clock, on_clock_event, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_clock, on_clock_event, LV_EVENT_PRESSING, NULL);
     lv_obj_add_event_cb(s_clock, on_clock_event, LV_EVENT_RELEASED, NULL);
     lv_obj_add_event_cb(s_clock, on_clock_event, LV_EVENT_PRESS_LOST, NULL);
     lv_obj_add_event_cb(s_clock, on_clock_draw, LV_EVENT_DRAW_MAIN, NULL);
@@ -5212,6 +5526,7 @@ static bool update_sleep(void)
             lv_obj_add_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
             apply_brightness(muse_settings_brightness()); /* v47 ning: clock at normal brightness, not 10% */
             { struct tm _tm; ESP_LOGI(TAG, "clock175: showing screen-off big clock style %d time_ok %d", s_clock_style, muse_clock_local(&_tm) ? 1 : 0); }
+            clock175_log_psram("enter clock");
 #endif
         } else {
             apply_brightness(0);
@@ -5234,10 +5549,12 @@ static bool update_sleep(void)
             lv_obj_add_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
             apply_brightness(muse_settings_brightness()); /* v47 ning: clock at normal brightness, not 10% */
             ESP_LOGI(TAG, "clock175: showing screen-off big clock (time arrived)");
+            clock175_log_psram("enter clock");
         } else if (!want_clock && s_clock_shown && !s_clock_wake_hold) {
             s_clock_shown = false;
             lv_obj_add_flag(s_clock, LV_OBJ_FLAG_HIDDEN);
-                apply_brightness(0);
+            clock175_img_release();
+            apply_brightness(0);
             if (muse_board->panel_sleep) muse_board->panel_sleep(true);
             lv_obj_set_style_bg_opa(s_cover, LV_OPA_COVER, 0);
             lv_obj_remove_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
@@ -5257,7 +5574,8 @@ static bool update_sleep(void)
         if (s_clock && !s_clock_wake_hold && !s_clock_preview_until_us) {
             s_clock_shown = false;
             lv_obj_add_flag(s_clock, LV_OBJ_FLAG_HIDDEN);
-            }
+            clock175_img_release();
+        }
 #endif
         /* Woken by a button: drop the cover now. Woken by touch: on release. */
         if (lv_obj_get_style_bg_opa(s_cover, 0) == LV_OPA_COVER) {
@@ -5270,7 +5588,8 @@ static bool update_sleep(void)
             s_clock_preview_until_us = 0;
             s_clock_shown = false;
             if (s_clock) lv_obj_add_flag(s_clock, LV_OBJ_FLAG_HIDDEN);
-            } else {
+            clock175_img_release();
+        } else {
             clock175_tick();
         }
     }
@@ -6351,6 +6670,9 @@ static void volume_watch(void)
 
 static void frame_tick_body(void)
 {
+#if CONFIG_MUSE_BAMBU175
+    clock175_release_poll();   /* 1.16: pre-TTS foreground release, LVGL task */
+#endif
 #if CONFIG_MUSE_PIXEL_AVATAR
     muse_pixel_avatar_poll(); /* bounded retry; independent of cloud success */
 #endif
@@ -6451,6 +6773,23 @@ static void frame_tick_body(void)
         muse_menu_close();
         update_chrome(now);   /* the pairing card stays above the app */
         return;   /* an app covers everything else */
+    }
+#endif
+#if CONFIG_MUSE_BAMBU175
+    if (s_settings_sliding) {
+        /* Frozen layer: no avatar render, no chrome/settings tick
+         * invalidations competing with the slide's one whole render
+         * per present. Mode/sleep above still ran; the settle frame
+         * at slide end repaints everything current. Watchdog: a
+         * missed end path must never freeze the face for good. */
+        if (!s_setdrag_claimed && s_settings &&
+            !lv_anim_get(s_settings, settings_overlay_y)) {
+            ESP_LOGW(TAG, "settings slide watchdog: clearing stuck slide state");
+            settings_slide_set(false);
+            lv_obj_invalidate(lv_screen_active());
+        } else {
+            return;
+        }
     }
 #endif
     update_chrome(now);
@@ -6637,6 +6976,12 @@ static void frame_tick_body(void)
 #if CONFIG_MUSE_PIXEL_AVATAR
     }
 #endif
+#if CONFIG_MUSE_BAMBU175
+    /* 1.17: Settings covers the face -- do not spend frame time
+     * rendering/invalidating the avatar underneath it. The exit
+     * full redraw (settings_overlay_hidden) repaints it whole. */
+    if (s_settings_open || s_settings_closing) render_builtin = false;
+#endif
     if (render_builtin && (!muse_board->epaper || mode != s_last_epaper_pose)) {
         muse_pixel_render(&pose);
         invalidate_muse();
@@ -6664,6 +7009,9 @@ static void mode_watch(lv_timer_t *timer)
     mic_ring_sync();
     turn_dot_sync();   /* within a refresh of the change, like the ring */
 #if CONFIG_MUSE_ROTATE175
+#if CONFIG_MUSE_BAMBU175
+    if (!s_settings_sliding)   /* icons frozen with the layer; phi still sampled at fill */
+#endif
     rotate175_ui_sync();   /* track phi between frames (15 ms) */
 #endif
 }
@@ -6671,15 +7019,37 @@ static void mode_watch(lv_timer_t *timer)
 static void frame_tick(lv_timer_t *timer)
 {
     (void)timer;
-#if CONFIG_MUSE_PERF
+    /* 1.17 frame budget log: UI tick cost avg/max every 5 s, with
+     * settings state and free PSRAM, so smoothness claims are
+     * measured on hardware (present gear/dropped-mid ride the
+     * existing 10 s present log in muse_lcd_bands.c). Budget:
+     * tick well under one TE period (16.8 ms); settings scroll
+     * should hold gear 1-2 (60/30 fps present). */
+    static int64_t s_ft_sum, s_ft_max, s_ft_log_us;
+    static uint32_t s_ft_n;
     int64_t t0 = esp_timer_get_time();
     frame_tick_body();
     turn_dot_sync();
-    muse_perf_ui_tick(esp_timer_get_time() - t0);
-#else
-    frame_tick_body();
-    turn_dot_sync();
+    int64_t dt = esp_timer_get_time() - t0;
+#if CONFIG_MUSE_PERF
+    muse_perf_ui_tick(dt);
 #endif
+    s_ft_sum += dt;
+    if (dt > s_ft_max) s_ft_max = dt;
+    s_ft_n++;
+    if (t0 - s_ft_log_us >= 5000000 && s_ft_n) {
+        s_ft_log_us = t0;
+        ESP_LOGI(TAG, "1.17 frame: ui_tick avg %lld us max %lld us n %u settings %d free PSRAM %u",
+                 (long long)(s_ft_sum / s_ft_n), (long long)s_ft_max, (unsigned)s_ft_n,
+#if CONFIG_MUSE_BAMBU175
+                 (int)s_settings_open,
+#else
+                 0,
+#endif
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        s_ft_sum = s_ft_max = 0;
+        s_ft_n = 0;
+    }
 }
 
 esp_err_t muse_ui_start(void)
@@ -6977,7 +7347,12 @@ bool muse_ui_image_draw(int x, int y, int w, int h, const uint16_t *pixels)
         }
         wake = true;
 #if CONFIG_MUSE_BAMBU175
-        alert_start();   /* new attention image: chirp until confirmed */
+        /* New attention image: chirp until confirmed -- unless a
+         * push card is up (or about to show), whose chirps already
+         * run to its expiry and must not drop back to 4. */
+        if (!s_notify_active && !s_notify_pending_show) {
+            alert_start();
+        }
 #endif
     }
 #if CONFIG_MUSE_WATCHER_CAMERA
@@ -7039,6 +7414,7 @@ static void clean_notify_text(char *dst, size_t cap, const char *src, const char
 {
     if (!dst || cap == 0) return;
     snprintf(dst, cap, "%s", (src && src[0]) ? src : (fallback ? fallback : ""));
+    muse_text_strip_system(dst);   /* 1.20 red line: no system English on the push card */
 #if CONFIG_MUSE_BAMBU175
     /* v39: drop codepoints the caption font cannot draw (controls,
      * private use, replacement char, symbols/emoji planes) instead of
@@ -7108,10 +7484,13 @@ bool muse_ui_notify_show(const char *title, const char *message, int duration_s)
     muse_state_set_asleep(false);
     muse_state_poke();
 #if CONFIG_MUSE_BAMBU175
-    /* v35 proactive push: light the screen and chirp up to 4 times,
-     * 4 s apart, until ning taps the card (on_notify_clicked) or it
-     * expires; the card stays lit while unconfirmed (alert_task). */
-    alert_start();
+    /* v35 proactive push: light the screen and chirp every 2.5 s for
+     * as long as the card is up (ning: sound matches display), until
+     * ning taps the card (on_notify_clicked) or it expires; quiet
+     * while it is read aloud or a call is on (alert_task). A card
+     * with no expiry (duration_s 0) chirps until tapped, bounded by
+     * the alert's 10 min cap. */
+    alert_start_until(s_notify_expire_us ? s_notify_expire_us : INT64_MAX);
 #endif
     xSemaphoreGive(s_image_mutex);
     return true;

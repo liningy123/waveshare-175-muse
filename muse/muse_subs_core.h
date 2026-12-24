@@ -87,6 +87,7 @@ typedef struct {
      * it was, so the lines kept never reflow. */
     int keep_from;
     uint32_t drops;      /* times older words were dropped (the lines count from a new first word) */
+    bool sys_dropped;    /* 1.20 red line: a system English segment started in this reply: its words never show */
     bool locked;         /* the passcode lock screen is up (muse_subs_lock) */
     bool paused;         /* a talk press's touch-down hides the band (muse_subs_pause) */
     int64_t paused_ms;

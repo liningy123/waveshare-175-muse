@@ -115,6 +115,10 @@ bool muse_settings_speaker_on(void);    /* off: replies are shown, not played */
 int muse_settings_mic_gain(void);       /* dB, 0..MUSE_MIC_GAIN_MAX */
 int muse_settings_brightness(void);     /* 10..100 */
 int muse_settings_sleep_s(void);        /* 0 = never */
+/* How long a push card stays up (Settings > Display > Notification
+ * time): 30, 60 or 120 s, 30 by default. Polled when a card is
+ * shown; the card's chirps run for the same span (muse_ui.c). */
+int muse_settings_notify_s(void);
 #if CONFIG_MUSE_MOTION_GESTURES
 bool muse_settings_lift_wake(void);
 bool muse_settings_face_down_quiet(void);
@@ -184,6 +188,7 @@ int muse_settings_saved_speaker_volume(void);
 void muse_settings_set_mic_gain(int db);
 void muse_settings_set_brightness(int pct);
 void muse_settings_set_sleep_s(int secs);
+void muse_settings_set_notify_s(int secs);   /* 30 / 60 / 120; anything else: 30 */
 void muse_settings_set_sleep_when_charged(bool always);
 muse_talk_mode_t muse_settings_talk_mode(void);
 void muse_settings_set_talk_mode(muse_talk_mode_t mode);

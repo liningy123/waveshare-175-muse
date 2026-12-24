@@ -42,6 +42,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "sdkconfig.h"
+#if CONFIG_MUSE_BAMBU175
+#include "muse_ui.h"   /* 1.16: pre-TTS foreground release request */
+#endif
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
@@ -49,6 +53,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lingtts.h"
+#include "muse_text.h"   /* 1.20: muse_text_strip_system (red line) */
 #include "lingtts_frontend.h"
 
 static const char *TAG = "muse_lingtts175";
@@ -215,17 +220,32 @@ static void engine_teardown(engine_t *e)
 
 /* Allocate arenas + ring sized to the free PSRAM actually available
  * with the session up, instead of v33's fixed 448 KB guard that the
- * session made unreachable. False: captions only. */
+ * session made unreachable. False: captions only.
+ * 1.20: admission also looks at the largest contiguous block, not
+ * just the free total -- fragmentation left free looking ample
+ * while the 136 KB shared arena (one contiguous allocation) had
+ * nowhere to go. The ring tier must likewise leave a contiguous
+ * block for itself next to shared; the small ring is still tried
+ * on the free total alone, since it may fit a different block
+ * than shared took. */
 static bool engine_create(size_t *ring_bytes, bool long_text)
 {
     size_t fe_bytes = lingtts_fe_arena_size_split();
     size_t need = fe_bytes + SHARED_BYTES + TTS_ARENA_BYTES;
     size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+    if (largest < SHARED_BYTES) {
+        ESP_LOGW(TAG, "skip TTS: largest PSRAM block %u < shared %u (free %u), captions only",
+                 (unsigned)largest, (unsigned)SHARED_BYTES,
+                 (unsigned)free_psram);
+        return false;
+    }
     if (long_text &&
-        free_psram >= need + RING_LONG_BYTES + MARGIN_BYTES) {
+        free_psram >= need + RING_LONG_BYTES + MARGIN_BYTES &&
+        largest >= SHARED_BYTES + RING_LONG_BYTES) {
         *ring_bytes = RING_LONG_BYTES;
-    } else if (free_psram >= need + RING_BYTES + MARGIN_BYTES) {
+    } else if (free_psram >= need + RING_BYTES + MARGIN_BYTES &&
+               largest >= SHARED_BYTES + RING_BYTES) {
         *ring_bytes = RING_BYTES;
     } else if (free_psram >= need + RING_SMALL_BYTES + MARGIN_BYTES) {
         *ring_bytes = RING_SMALL_BYTES;
@@ -238,9 +258,11 @@ static bool engine_create(size_t *ring_bytes, bool long_text)
     engine_t *e = &s_engine;
     memset(e, 0, sizeof(*e));
     const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    /* 1.20: largest first, so the small arenas cannot carve the
+     * one block shared needs down below 136 KB. */
+    e->shared = heap_caps_aligned_alloc(16, SHARED_BYTES, caps);
     e->fe_arena = heap_caps_aligned_alloc(16, fe_bytes, caps);
     e->tts_arena = heap_caps_aligned_alloc(16, TTS_ARENA_BYTES, caps);
-    e->shared = heap_caps_aligned_alloc(16, SHARED_BYTES, caps);
     size_t model_size = 0, fe_size = 0;
     bool ok = e->fe_arena && e->tts_arena && e->shared &&
               map_partition("lingtts_model", "LTTS", 12, &e->model,
@@ -271,10 +293,10 @@ static bool engine_create(size_t *ring_bytes, bool long_text)
         engine_teardown(e);
         return false;
     }
-    ESP_LOGI(TAG, "LingTTS ready: fe %u + tts %u + shared %u, ring %u, free PSRAM %u -> %u",
+    ESP_LOGI(TAG, "LingTTS ready: fe %u + tts %u + shared %u, ring %u, free PSRAM %u (largest %u) -> %u",
              (unsigned)fe_bytes, (unsigned)TTS_ARENA_BYTES,
              (unsigned)SHARED_BYTES, (unsigned)*ring_bytes,
-             (unsigned)free_psram,
+             (unsigned)free_psram, (unsigned)largest,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     return true;
 }
@@ -366,6 +388,10 @@ static char *clean_text(const char *text)
         out[o++] = c;
     }
     out[o] = '\0';
+    /* 1.20 red line, second filter at the speech entrance itself:
+     * whatever path the text took to get here, system English
+     * segments are cut before synthesis; normal English stays. */
+    muse_text_strip_system(out);
     return out;
 }
 
@@ -387,6 +413,31 @@ static void worker(void *arg)
         s_yields = 0;
         size_t ring_bytes = RING_SMALL_BYTES;
         bool long_text = s_text && strlen(s_text) > LONG_TEXT_BYTES;
+#if CONFIG_MUSE_BAMBU175
+        /* 1.16 (ning: speech must not be squeezed out by background
+         * residents): before allocating arenas, ask the LVGL task
+         * to return the weather face's icon buffer / image cache /
+         * asset mmap, and wait briefly for it (one 40 ms frame is
+         * typical; 300 ms cap, then speak anyway -- engine_create's
+         * own guard still decides). This worker must not free LVGL
+         * objects itself: LVGL may be mid-draw on core 1. Nothing
+         * here touches wake word, voice buffers or the network. */
+        ESP_LOGI(TAG, "1.16 pre-TTS: free PSRAM %u largest %u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        if (muse_ui_clock175_release_request()) {
+            int waited_ms = 0;
+            while (!muse_ui_clock175_release_done() && waited_ms < 300) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                waited_ms += 5;
+            }
+            ESP_LOGI(TAG, "1.16 pre-TTS foreground release %s after %d ms: free PSRAM %u largest %u",
+                     muse_ui_clock175_release_done() ? "done" : "TIMED OUT",
+                     waited_ms,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        }
+#endif
         bool ok = engine_create(&ring_bytes, long_text);
         if (ok && long_text) {
             ESP_LOGI(TAG, "1.08 long reply (%u bytes): ring %u B, prebuffer %u B, worker prio %u",

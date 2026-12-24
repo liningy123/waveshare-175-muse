@@ -741,6 +741,55 @@ void muse_audio_chirp(int rising)
     muse_audio_write_end();
 }
 
+
+/* 1.17 (ning): settings wheel detent -- a short quiet "da" per item
+ * crossed. Never blocks the caller (LVGL/touch): crossings coalesce
+ * into one pending click on a lazy low-priority core-0 task with a
+ * PSRAM stack, throttled to one click per 40 ms so a fast fling
+ * ticks like a detent wheel instead of buzzing. */
+static TaskHandle_t s_tick_task;
+static volatile int64_t s_tick_last_us;
+
+static void tick_task(void *arg)
+{
+    (void)arg;
+    /* 1.18 (ning): a crisp detent "da", not the 1.17 muffled bong.
+     * A 6 ms click: instant attack, fast exponential decay, a high
+     * fundamental with a brighter harmonic -- like a mechanical
+     * wheel notch, gone before it can ring. */
+    enum { MS = 6, N = MUSE_AUDIO_RATE * MS / 1000 };
+    static int16_t buf[N];
+    for (int i = 0; i < N; i++) {
+        float t = (float)i / MUSE_AUDIO_RATE;
+        float env = expf(-t * 900.0f);
+        float v = sinf(2.0f * (float)M_PI * 3400.0f * t) +
+                  0.6f * sinf(2.0f * (float)M_PI * 5200.0f * t);
+        buf[i] = (int16_t)(v * env * 3000.0f);
+    }
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        muse_audio_write(buf, N);
+        muse_audio_write_end();
+    }
+}
+
+void muse_audio_tick(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (now - s_tick_last_us < 40000) {
+        return;   /* coalesce: at most ~25 ticks/s */
+    }
+    s_tick_last_us = now;
+    if (!s_tick_task) {
+        if (xTaskCreatePinnedToCoreWithCaps(tick_task, "ui_tick", 4096, NULL, 3,
+                                            &s_tick_task, 0, MUSE_BIG_CAPS) != pdPASS) {
+            s_tick_task = NULL;
+            return;
+        }
+    }
+    xTaskNotifyGive(s_tick_task);
+}
+
 #if CONFIG_MUSE_REPLY_NOTIFY
 void muse_audio_notify(void)
 {

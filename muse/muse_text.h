@@ -106,6 +106,30 @@ size_t muse_text_strip_markdown(char *s, uint64_t wrapped);
  */
 void muse_text_sentence_case(char *s);
 
+/* 1.18/1.20 (ning, red line: never read system English aloud): the
+ * system appends English instruction/report segments to some
+ * messages ("[usage] context_tokens=..." was the first seen; 1.20
+ * it leaked again through a segment 1.18 did not know). Strip them
+ * in place before display and before speech. Rules, deliberately
+ * narrow so ordinary English content survives whole:
+ *  - tail markers cut the text there (the segment runs to the end):
+ *    [usage] [system] [context] [instruction(s)] [developer]
+ *    [tool] [tool_result] [tool_use] [function_call] [Subagent...
+ *    [BEGIN EXTERNAL CONTENT... [BEGIN USER CONTEXT...
+ *    <system-reminder> -- only when not glued to a word character
+ *    before it, so "my[system]" in prose stays;
+ *  - [[hatch_widget:...]] spans and [END ... CONTENT/CONTEXT]
+ *    fence lines are removed, text after them stays;
+ *  - known system lines at a line start go whole: *_tokens=...,
+ *    "Choices shown...", embed_token..., hatch_widget...,
+ *    tool_result/tool_use lines;
+ *  - everything else, including plain English sentences, is kept
+ *    byte for byte. Trailing whitespace is trimmed. */
+void muse_text_strip_system(char *s);
+
+/* 1.18 name, kept for existing callers: same filter as above. */
+void muse_text_strip_usage(char *s);
+
 #ifdef __cplusplus
 }
 #endif

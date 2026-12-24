@@ -1703,9 +1703,17 @@ static void back_off(void)
 
 static void drop_oldest(void)
 {
+    /* 1.20: empty guard -- a second drop for the same note used to
+     * drive the count negative and memmove a huge size (heap
+     * corruption). Callers dedupe too; this is the last line. */
+    if (s_held_count <= 0) {
+        ESP_LOGW(TAG, "drop_oldest with no saved notes: ignored");
+        return;
+    }
     free(s_held[0].pcm);
     s_held_count--;
     memmove(s_held, s_held + 1, s_held_count * sizeof(s_held[0]));
+    memset(&s_held[s_held_count], 0, sizeof(s_held[0]));   /* no stale pcm to double-free */
     if (!s_held_count) {
         s_next_send_us = 0;
         s_send_backoff_us = RETRY_MIN_US;
@@ -1942,6 +1950,11 @@ static bool send_held(bool quiet)
     size_t sent = 0;
     feed_t fed = feed_rest(h->pcm, h->frames, &sent, true, false, h->owner);
     bool delivered = false, interrupted = false;
+    /* 1.20: the LINGTTS path drops the note before the reply; the
+     * delivered/interrupted handling below must not drop again
+     * (that would eat the next note, or corrupt the count when
+     * this was the only one). h is stale once dropped. */
+    bool dropped = false;
     if (fed == FED && quiet) {
         delivered = wait_landed() != MUSE_HATCH_EV_NONE;
     } else if (fed == FED) {
@@ -1949,6 +1962,7 @@ static bool send_held(bool quiet)
         /* v34: as finish_note -- the saved note is fully uploaded, so
          * free it before the reply for the TTS arenas. */
         drop_oldest();
+        dropped = true;
         s_next_send_us = 0;
         s_send_backoff_us = RETRY_MIN_US;
         interrupted = hatch_reply(&delivered, "正在发送语音", true);
@@ -1970,14 +1984,16 @@ static bool send_held(bool quiet)
     }
     const char *caption;
     if (delivered || interrupted) {
-        drop_oldest();
+        if (!dropped) {
+            drop_oldest();
+        }
         s_next_send_us = 0;   /* the next one right away */
         s_send_backoff_us = RETRY_MIN_US;
         if (quiet) {
             muse_state_set_caption("留言已发送");
         }
         return interrupted;
-    } else if (++h->tries >= HELD_TRIES) {
+    } else if (!dropped && ++h->tries >= HELD_TRIES) {
         ESP_LOGW(TAG, "giving up on a saved note after %d tries", h->tries);
         drop_oldest();
         caption = "COULDN'T SEND A SAVED NOTE";

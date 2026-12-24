@@ -21,6 +21,7 @@
 #include <string.h>
 #include <strings.h>
 #include "esp_log.h"
+#include "muse_text.h"
 static const char *TAG = "options175";
 
 static const cJSON *member(const cJSON *j, const char *key) { return cJSON_GetObjectItemCaseSensitive(j, key); }
@@ -57,12 +58,9 @@ static void append_question(char *out, size_t cap, const char *text)
  * as missing so an empty title/display_text cannot hide the actual question. */
 static bool clean_question(char *out)
 {
-    char *marker;
-    while ((marker = strstr(out, "[[hatch_widget:"))) {
-        char *end = strstr(marker, "]]");
-        if (!end) { *marker = '\0'; break; }
-        memmove(marker, end + 2, strlen(end + 2) + 1);
-    }
+    /* 1.20 red line: system English segments and widget spans go;
+     * ordinary English in the question stays. */
+    muse_text_strip_system(out);
     char *start = out;
     while (isspace((unsigned char)*start)) ++start;
     size_t n = strlen(start);
@@ -70,6 +68,16 @@ static bool clean_question(char *out)
     memmove(out, start, n);
     out[n] = '\0';
     return n > 0;
+}
+
+/* A reported selection against a stored (already stripped) label:
+ * strip the report the same way before comparing. */
+static bool selected_is(const char *selected, const char *label)
+{
+    char clean[MUSE_OPTION_BYTES];
+    if (!selected || !copy(clean, sizeof(clean), selected)) return false;
+    muse_text_strip_system(clean);
+    return !strcmp(clean, label);
 }
 
 static bool question_text(char *out, size_t cap, const char *text)
@@ -124,10 +132,20 @@ static bool receive_widget(const cJSON *widget, const char *message, const cJSON
     const char *selected = string(state, "selectedText");
     if (!selected) selected = string(state, "selected_text");
     if (!selected) selected = string(state, "selected");
+    /* 1.20 red line: labels are shown (and sent back) as-is, so a
+     * system segment riding on one is cut here; a label that was
+     * nothing but system text rejects the card rather than showing. */
+    char selected_clean[MUSE_OPTION_BYTES];
+    bool have_selected = selected && copy(selected_clean, sizeof(selected_clean), selected);
+    if (have_selected) muse_text_strip_system(selected_clean);
     for (int i = 0; ok && i < q.count; ++i) {
         ok = copy(q.labels[i], sizeof(q.labels[i]), cJSON_GetStringValue(cJSON_GetArrayItem(options, i)));
+        if (ok) {
+            muse_text_strip_system(q.labels[i]);
+            ok = q.labels[i][0] != '\0';
+        }
         for (int k = 0; ok && k < i; ++k) if (!strcmp(q.labels[k], q.labels[i])) ok = false;
-        if (selected && !strcmp(selected, q.labels[i])) q.selected = i;
+        if (have_selected && !strcmp(selected_clean, q.labels[i])) q.selected = i;
     }
     /* A question is display-only and can be clipped; IDs and choices cannot. An empty display_text is the message's
      * text emptied on purpose: only the widget's own title stands in for it, never its content, transcript or what
@@ -194,7 +212,7 @@ bool muse_options_receive_message(const cJSON *payload, const char *message_id, 
                 q.state_version = version->valuedouble;
             }
             q.selected = -1;
-            for (int i = 0; i < q.count; ++i) if (!strcmp(selected, q.labels[i])) q.selected = i;
+            for (int i = 0; i < q.count; ++i) if (selected_is(selected, q.labels[i])) q.selected = i;
             if (q.selected < 0) {
                 muse_options_result(q.generation, MUSE_OPTIONS_STALE, false, "Answered in the Muse app.");
             } else {
@@ -259,5 +277,5 @@ bool muse_options_state_response(const muse_options_t *q, const cJSON *response)
     if (cJSON_IsObject(result)) response = result;
     const char *selected = string(member(member(response, "state"), "data"), "selectedText");
     return cJSON_IsTrue(member(response, "applied")) ||
-           (selected && q->selected >= 0 && q->selected < q->count && !strcmp(selected, q->labels[q->selected]));
+           (selected && q->selected >= 0 && q->selected < q->count && selected_is(selected, q->labels[q->selected]));
 }

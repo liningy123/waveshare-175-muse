@@ -54,6 +54,7 @@ static void reset_reply(muse_subs_t *s)
     s->have_reply = false;
     s->keep_from = 0;
     s->drops = 0;
+    s->sys_dropped = false;
     s->have_clock = false;   /* a reply's clock is its own: the next one waits for its first clock */
     if (!s->hidden) {
         s->hidden = true;
@@ -165,6 +166,7 @@ void muse_subs_words(muse_subs_t *s, uint16_t reply_id, uint8_t flags, uint16_t 
         s->text_end = off;
         s->ended = false;
         s->end_seen_ms = 0;
+        s->sys_dropped = false;   /* the rewritten tail is judged again */
     }
     for (int i = 0; i < count; i++) {
         uint32_t woff = off;
@@ -175,6 +177,37 @@ void muse_subs_words(muse_subs_t *s, uint16_t reply_id, uint8_t flags, uint16_t 
         char clean[256];
         int n = muse_subs_utf8_clean(clean, sizeof(clean), w[i].utf8, w[i].len);
         if (n == 0) {
+            s->text_end = off;
+            continue;
+        }
+        /* 1.20 red line: a word opening a system English segment
+         * ([usage]/[system]/[Subagent.../widget span) and every word
+         * after it in this reply are dropped, never shown. Ordinary
+         * English words before it stay. (The call's audio is the
+         * server's; this guards the band.) */
+        if (!s->sys_dropped) {
+            static const char *const sys_open[] = {
+                "[usage]", "[system]", "[context]", "[instruction",
+                "[developer]", "[tool]", "[tool_result]", "[tool_use]",
+                "[function_call]", "[subagent", "[[hatch_widget:",
+                "[begin external content", "[begin user context",
+            };
+            const char *q = clean;
+            while (*q == ' ' || *q == '\t') q++;
+            for (size_t k = 0; k < sizeof(sys_open) / sizeof(sys_open[0]); k++) {
+                size_t j = 0;
+                while (sys_open[k][j] && q[j] &&
+                       (q[j] >= 'A' && q[j] <= 'Z' ? q[j] - 'A' + 'a' : q[j]) ==
+                           sys_open[k][j]) {
+                    j++;
+                }
+                if (!sys_open[k][j]) {
+                    s->sys_dropped = true;
+                    break;
+                }
+            }
+        }
+        if (s->sys_dropped) {
             s->text_end = off;
             continue;
         }

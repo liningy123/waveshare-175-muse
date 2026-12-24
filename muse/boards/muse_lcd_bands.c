@@ -177,6 +177,7 @@ static const uint8_t *s_prev_full_ptr;       /* previous whole flush's buffer (a
 static volatile uint32_t s_rc_hit, s_rc_miss, s_rc_fallback, s_rc_stale;
 static volatile uint32_t s_rc_partial, s_rc_giveup, s_rc_direct, s_rc_altviol;
 static volatile uint32_t s_rc_qfull, s_rc_sent, s_rc_suppressed, s_rc_merged;
+static volatile uint32_t s_slide_partial_dropped;   /* partials frozen out during a settings slide */
 static int64_t s_rc_log_us;
 
 static void rotcache_maybe_log(int64_t now)
@@ -425,6 +426,16 @@ static esp_err_t queue_band(lv_display_t *disp, esp_lcd_panel_handle_t panel, in
         rotcache_invalidate(&s_rc_partial);
         s_prev_full_ptr = NULL;
         s_last_content_us = esp_timer_get_time();
+        if (muse_ui_settings_sliding()) {
+            /* Frozen slide layer: this partial is stale scene churn
+             * (avatar/chrome/clock). Dropping it WITHOUT redraw_all
+             * is the point -- the next y move invalidates whole and
+             * renders once, and the slide-end settle frame repaints
+             * whatever changed meanwhile. Redrawing here was the
+             * second scene render per presented frame. */
+            s_slide_partial_dropped++;
+            return ESP_ERR_NOT_ALLOWED;
+        }
         if (!s_rotate_redraw_queued) {
             s_rotate_redraw_queued = true;
             lv_async_call(redraw_all, NULL);
@@ -1013,17 +1024,59 @@ learned:
 typedef struct {
     int32_t dc, ds;         /* cos/sin(phi) in 16.16 */
     bool on;
-    bool smooth;            /* v56: slow/settled -> edge bilinear */
+    bool settled;           /* 1.20: still >=180 ms -> exact flat test (below) */
+    bool nearest;           /* settings slide: nearest only, bilinear returns on settle frame */
 } rotate_t;
+
+/*
+ * 1.20 (ning rejected 1.19: nearest while turning, bilinear only
+ * after stopping read as the whole picture slowly coming into
+ * focus, like presbyopia). Edge bilinear now runs for the WHOLE
+ * turn; nothing about sharpness changes when the angle stops.
+ * What keeps a photo background (weather clock: nearly every
+ * pixel differs from its neighbours) from blowing the fill
+ * budget is not a blur tier but three cheaper decisions:
+ *  1. Flat test by threshold, not exact equality (moving only):
+ *     taps within dR<=1, dG<=3, dB<=1 of the centre pixel take
+ *     nearest -- the bilinear result is a convex mix of those
+ *     taps, so it cannot differ from the centre by more than
+ *     that cap (~3-5% of full scale, invisible in motion, and
+ *     the cap is a guarantee, not an average). High-contrast
+ *     taps (text strokes, icon outlines, bar borders) always
+ *     blend. Settled frames tighten the test back to exact
+ *     equality, so the resting picture is the most accurate
+ *     version of the same sampler -- no focus-pull pop.
+ *  2. The blend is parallel-channel integer maths (below): no
+ *     squares, no sqrt LUT, no sqrtf -- the gamma blend's heavy
+ *     lifting is gone. Linear-space midpoints are a touch
+ *     darker than gamma ones; in motion that is invisible, and
+ *     settled uses the same blend, so there is no tone pop
+ *     either. (1.19's gamma path is deleted, not kept: its
+ *     settle fill on a photo was the late-piece/tear risk.)
+ *  3. Over-budget service drops the present gear (60 -> 30 ->
+ *     20 fps, whole sharp frames, present_plan) instead of
+ *     dropping edge sharpness. A slower clear turn beats a
+ *     fast blurred one, and one angle per whole frame at a
+ *     gear spacing the service fits is what prevents jelly
+ *     (halves landing in different refreshes at different
+ *     angles); late pieces are still counted, never cut.
+ * Zero extra memory: no edge mask, taps are the neighbour loads
+ * the flat test already made, reused by the blend.
+ */
+static uint32_t s_rot_moving_n, s_rot_settled_n;
+/* Edge/disc pixel counts for the 10 s present log (windowed,
+ * reset by present_log_maybe). Disc counts chord widths of
+ * non-cardinal rows, so the ratio is approximate by the few
+ * out-of-source corner pixels -- fine for a cost gauge. */
+static uint32_t s_rot_edge_px, s_rot_disc_px;
 
 static rotate_t rotate_snapshot(void)
 {
-    rotate_t r = { 65536, 0, false, false };
-    /* v56 quality tier from angular speed between frames, with
-     * hysteresis: enter smooth below 18 deg/s, leave above 30. */
+    rotate_t r = { 65536, 0, false, false, muse_ui_settings_sliding() };
     static int32_t s_last_mdeg;
     static int64_t s_last_us;
-    static bool s_smooth = true;
+    static int64_t s_last_move_us;
+    static bool s_moving;
     int64_t now_us = esp_timer_get_time();
     int32_t mdeg = muse_rotate175_phi_mdeg();
     if (mdeg > 50 || mdeg < -50) {
@@ -1032,82 +1085,85 @@ static rotate_t rotate_snapshot(void)
         r.ds = (int32_t)lroundf(sinf(phi) * 65536.0f);
         r.on = true;
         if (s_last_us) {
+            int32_t d = mdeg - s_last_mdeg;
+            if (d > 180000) d -= 360000;
+            if (d < -180000) d += 360000;
+            if (d < 0) d = -d;
             int64_t dt_us = now_us - s_last_us;
-            if (dt_us > 5000 && dt_us < 500000) {
-                int32_t d = mdeg - s_last_mdeg;
-                if (d > 180000) d -= 360000;
-                if (d < -180000) d += 360000;
-                int32_t dps = (int32_t)((int64_t)(d < 0 ? -d : d) * 1000 / dt_us);
-                if (s_smooth && dps > 30) s_smooth = false;
-                else if (!s_smooth && dps < 18) s_smooth = true;
-            } else if (dt_us >= 500000) {
-                s_smooth = true;   /* settled / first frame after idle */
+            /* Any visible angle change between presents is motion.
+             * 1.20: motion no longer changes the sampler's
+             * sharpness, only which flat test it may use. A big
+             * jump after idle is motion too, not a settled first
+             * frame. */
+            if (d > 50 && (dt_us < 500000 || d > 2000)) {
+                s_moving = true;
+                s_last_move_us = now_us;
             }
+        } else {
+            s_last_move_us = now_us - 180000;   /* first frame: settled */
+        }
+        if (s_moving && now_us - s_last_move_us >= 180000) {
+            s_moving = false;   /* settled tier from here */
         }
         s_last_mdeg = mdeg;
         s_last_us = now_us;
-        r.smooth = s_smooth && !muse_rotate175_touch_down();   /* v58: nearest while touching */
+        /* Finger down keeps the cheaper threshold test even when
+         * still: the next move is imminent and responsiveness
+         * matters more than the last LSB. Sharpness is the same
+         * either way -- edges blend in both tiers. */
+        r.settled = !s_moving && !muse_rotate175_touch_down();
+        if (r.settled) s_rot_settled_n++; else s_rot_moving_n++;
     }
     return r;
 }
 
-/* v56 (ning: v55 rotating "卡成动画片"): the 4x4 Catmull-Rom
- * wide kernel cost 300-500 cycles per edge pixel, and "edge" (any
- * of the 2x2 source neighbours differing) is a large fraction of
- * an anti-aliased / dithered scene, so the fill blew the ~13 ms
- * wire budget and frames dropped. Smoothness first now:
- *  - Turning faster than ~25 deg/s: pure nearest-neighbour, the
- *    v41 loop exactly (no edge test at all). Motion masks jaggies;
- *    frame rate is what the eye sees.
- *  - Slow turn / settled: only true edge pixels get a 2x2 bilinear
- *    blend in linear (squared) space (v55's gamma lesson kept: a
- *    half-covered white edge lands near 188/255, not 128), with
- *    integer weights and a sqrt LUT -- about 1/6 the v55 cost.
- * Flat pixels keep nearest in both tiers; cardinal angles stay
- * pixel-exact. Pixels are RGB565_SWAPPED; out-of-frame taps black. */
-static const uint8_t rotate_isqrt_lut[64] = {
-    0,1,1,1,2,2,2,2,2,3,3,3,3,3,3,3,4,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,
-    5,5,5,5,6,6,6,6,6,6,6,6,6,6,6,6,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,
-};
-static inline int rotate_sqrt_lut(int acc, int maxv)
+/*
+ * 1.20 fast blend: 2x2 bilinear, all three channels in one
+ * 32-bit word. Each RGB565 tap expands to fields with guard
+ * bits -- R at bits 20-24, G at 10-15, B at 0-4 (10-bit slots)
+ * -- so a weighted sum with weights totalling 16 cannot carry
+ * between channels (worst slot: G 63*16 = 1008 < 1024). Two
+ * horizontal lerps then one vertical, weights fx/fy rounded to
+ * 1/16 pixel (position error <= 1/32 px, invisible in motion;
+ * settled shares the blend, see header). ~50 simple ops per
+ * edge pixel and no extra loads: the caller passes the four
+ * taps its flat test already fetched. Out-of-frame taps arrive
+ * as 0 (black), as the old blend treated them.
+ */
+static inline uint32_t rotate_expand(uint16_t swapped)
 {
-    /* acc: sum(weight * v^2), weights sum to 256; v2 <= 63^2. */
-    int v2 = acc >> 8;
-    if (v2 <= 0) return 0;
-    int v = v2 < 64 ? rotate_isqrt_lut[v2]
-                     : (int)sqrtf((float)v2);
-    while ((v + 1) * (v + 1) <= v2) v++;
-    while (v > 0 && v * v > v2) v--;
-    return v > maxv ? maxv : v;
+    uint32_t px = ((uint32_t)swapped >> 8) | ((uint32_t)swapped << 8);
+    return ((px & 0xF800u) << 9) | ((px & 0x07E0u) << 5) | (px & 0x1Fu);
 }
-static inline uint16_t rotate_blend(const uint16_t *src, int w, int rows,
-                                    int i0, int j0, int fx, int fy)
+static inline uint16_t rotate_blend4(uint16_t tl, uint16_t tr,
+                                     uint16_t bl, uint16_t br,
+                                     int fx, int fy)
 {
-    /* 2x2 taps at (i0..i0+1, j0..j0+1), fx/fy 0..255. */
-    int acc_r = 0, acc_g = 0, acc_b = 0;
-    for (int j = 0; j < 2; j++) {
-        int jj = j0 + j;
-        if ((uint32_t)jj >= (uint32_t)rows) continue;
-        int wy = j ? fy : 256 - fy;
-        if (!wy) continue;
-        const uint16_t *row = src + (size_t)jj * w;
-        for (int i = 0; i < 2; i++) {
-            int ii = i0 + i;
-            int weight = (i ? fx : 256 - fx) * wy >> 8;
-            if (!weight || (uint32_t)ii >= (uint32_t)w) continue;
-            uint32_t px = row[ii];
-            px = (px >> 8) | (px << 8);        /* unswap to RGB565 */
-            int r = (px >> 11) & 0x1F, g = (px >> 5) & 0x3F, b = px & 0x1F;
-            acc_r += r * r * weight;
-            acc_g += g * g * weight;
-            acc_b += b * b * weight;
-        }
-    }
-    uint32_t px = ((uint32_t)rotate_sqrt_lut(acc_r, 31) << 11) |
-                  ((uint32_t)rotate_sqrt_lut(acc_g, 63) << 5) |
-                  (uint32_t)rotate_sqrt_lut(acc_b, 31);
-    return (uint16_t)((px >> 8) | (px << 8));
+    int tx = (fx + 8) >> 4, ty = (fy + 8) >> 4;   /* 0..16 */
+    int wx = 16 - tx, wy = 16 - ty;
+    /* Mask after >>4 clears the spill into each slot's guard. */
+    uint32_t top = ((rotate_expand(tl) * (uint32_t)wx +
+                     rotate_expand(tr) * (uint32_t)tx) >> 4) & 0x01F0FC1Fu;
+    uint32_t bot = ((rotate_expand(bl) * (uint32_t)wx +
+                     rotate_expand(br) * (uint32_t)tx) >> 4) & 0x01F0FC1Fu;
+    uint32_t e = (top * (uint32_t)wy + bot * (uint32_t)ty) >> 4;
+    uint32_t px = ((e >> 9) & 0xF800u) | ((e >> 5) & 0x07E0u) | (e & 0x1Fu);
+    return (uint16_t)((px >> 8) | (px << 8));   /* back to swapped */
 }
+
+/*
+ * Moving flat-test mask, applied to the swapped pixels directly
+ * (byte swap is a bit permutation, so the mask swaps too).
+ * Unswapped, the bits that must NOT differ are R bits 12-15
+ * (only bit 11 may: |dR| <= 1), G bits 7-10 (bits 5-6 may:
+ * |dG| <= 3, a similar fraction of G's 6 bits), B bits 1-4
+ * (bit 0 may: |dB| <= 1): mask 0xF79E, byte-swapped 0x9EF7.
+ * Conservative by construction: a small difference that crosses
+ * a binary boundary (R 15 -> 16) fails the test and blends --
+ * that costs time, never quality. The guarantee runs the other
+ * way: passing means every tap is within the cap above.
+ */
+#define ROT_FLAT_MASK_SWAPPED 0x9EF7u
 
 /* Rows [y, y+h) of the rotated picture into chunk (packed, panel order). */
 static void rotate_piece(const rotate_t *r, const uint16_t *src, uint16_t *chunk, int y, int h)
@@ -1115,6 +1171,14 @@ static void rotate_piece(const rotate_t *r, const uint16_t *src, uint16_t *chunk
     const int w = s_cols, rows = s_rows;
     const int32_t c = (w - 1) << 15;              /* centre 232.5 in 16.16 */
     const float rad = (float)(w - 1) / 2.0f;
+    /* Exact cardinal: steps land on pixel centres, nearest is
+     * already pixel-perfect; skip the flat test entirely. This
+     * is the only nearest-only path left, and it is exact. */
+    /* Slide frames trade edge bilinear for fill time (the panel is
+     * moving; the settle frame at slide end repaints bilinear).
+     * This is slide-only, not the 1.19 turning tier ning rejected. */
+    const bool cardinal = r->dc == 0 || r->ds == 0 || r->nearest;
+    uint32_t edge_px = 0, disc_px = 0;
     for (int row = 0; row < h; row++) {
         int dy = y + row;
         uint16_t *out = chunk + (size_t)row * w;
@@ -1126,41 +1190,79 @@ static void rotate_piece(const rotate_t *r, const uint16_t *src, uint16_t *chunk
         int x1 = (w - 1) / 2 - half, x2 = (w - 1) / 2 + half;
         if (x1 < 0) x1 = 0;
         if (x2 >= w) x2 = w - 1;
+        if (!cardinal) disc_px += (uint32_t)(x2 - x1 + 1);
         /* src at dest (x1, dy), then step (+cos, -sin) per dest pixel. */
         int32_t dx = ((x1 << 16) - c), dyy = ((dy << 16) - c);
         int32_t px = c + (int32_t)(((int64_t)dx * r->dc + (int64_t)dyy * r->ds) >> 16);
         int32_t py = c + (int32_t)(((int64_t)dyy * r->dc - (int64_t)dx * r->ds) >> 16);
-        /* Exact cardinal: steps land on pixel centres, nearest is
-         * already pixel-perfect; skip the edge test entirely. */
-        bool cardinal = r->dc == 0 || r->ds == 0 || !r->smooth;
         for (int x = x1; x <= x2; x++, px += r->dc, py -= r->ds) {
             int32_t ix = (px + 32768) >> 16, iy = (py + 32768) >> 16;
             if ((uint32_t)ix >= (uint32_t)w || (uint32_t)iy >= (uint32_t)rows) {
                 continue;
             }
-            uint16_t centre = src[(size_t)iy * w + ix];
-            /* The other bilinear taps sit on the side the fraction
-             * leans to; if both axis neighbours there match the
-             * centre, this is flat fill and nearest is exact. */
-            int ox = (px & 0xFFFF) >= 32768 ? ix - 1 : ix + 1;
-            int oy = (py & 0xFFFF) >= 32768 ? iy - 1 : iy + 1;
-            if (cardinal ||
-                ((uint32_t)ox < (uint32_t)w && (uint32_t)oy < (uint32_t)rows &&
-                 src[(size_t)iy * w + ox] == centre &&
-                 src[(size_t)oy * w + ix] == centre &&
-                 src[(size_t)oy * w + ox] == centre)) {
+            const uint16_t *cp = src + (size_t)iy * w + ix;
+            uint16_t centre = *cp;
+            if (cardinal) {
                 out[x] = centre;
                 continue;
             }
+            /* The other bilinear taps sit on the side the fraction
+             * leans to: centre+(sx,0), +(0,sy), +(sx,sy) are
+             * exactly the 2x2 tap set. Load them once, by pointer
+             * offset; the flat test and, if needed, the blend
+             * share them. Interior pixels (all but the frame's
+             * rim) skip per-tap bounds checks. */
+            int sx = (px & 0xFFFF) >= 32768 ? -1 : 1;
+            int sy = (py & 0xFFFF) >= 32768 ? -1 : 1;
+            uint16_t nx, ny, nd;
+            bool in_frame = (uint32_t)(ix - 1) < (uint32_t)(w - 2) &&
+                            (uint32_t)(iy - 1) < (uint32_t)(rows - 2);
+            if (in_frame) {
+                nx = cp[sx];
+                ny = cp[sy * w];
+                nd = cp[sy * w + sx];
+            } else {
+                int ox = ix + sx, oy = iy + sy;
+                bool in_x = (uint32_t)ox < (uint32_t)w;
+                bool in_y = (uint32_t)oy < (uint32_t)rows;
+                nx = in_x ? src[(size_t)iy * w + ox] : 0;
+                ny = in_y ? src[(size_t)oy * w + ix] : 0;
+                nd = (in_x && in_y) ? src[(size_t)oy * w + ox] : 0;
+                in_frame = in_x && in_y;
+            }
+            bool flat;
+            if (!in_frame) {
+                flat = false;   /* frame edge: blend toward black */
+            } else if (r->settled) {
+                flat = nx == centre && ny == centre && nd == centre;
+            } else {
+                flat = (((uint32_t)(centre ^ nx) | (centre ^ ny) |
+                         (centre ^ nd)) & ROT_FLAT_MASK_SWAPPED) == 0;
+            }
+            if (flat) {
+                out[x] = centre;
+                continue;
+            }
+            edge_px++;
             /* Edge pixel: bilinear at the true fractional position.
              * Pixel centres sit on integer coordinates, so the tap
              * origin is floor() and the fraction is what remains. */
             int i0 = px >> 16, j0 = py >> 16;
             int fx = (px - (i0 << 16)) >> 8;
             int fy = (py - (j0 << 16)) >> 8;
-            out[x] = rotate_blend(src, w, rows, i0, j0, fx, fy);
+            uint16_t tl, tr, bl, br;
+            if (sx > 0) {           /* centre is the left column */
+                if (sy > 0) { tl = centre; tr = nx; bl = ny; br = nd; }
+                else         { tl = ny; tr = nd; bl = centre; br = nx; }
+            } else {                /* centre is the right column */
+                if (sy > 0) { tl = nx; tr = centre; bl = nd; br = ny; }
+                else         { tl = nd; tr = ny; bl = nx; br = centre; }
+            }
+            out[x] = rotate_blend4(tl, tr, bl, br, fx, fy);
         }
     }
+    s_rot_edge_px += edge_px;
+    s_rot_disc_px += disc_px;
 }
 #endif
 
@@ -1225,6 +1327,12 @@ static void send_band(const band_t *b, int *k)
 bool muse_lcd_bands_rotate_refresh(void)
 {
     if (!s_bands || !s_cols || !s_rows) return false;
+    if (muse_ui_settings_sliding()) {
+        /* Slide presents already carry the newest phi at send time;
+         * an extra angle frame between them only makes intervals uneven. */
+        s_rc_suppressed++;
+        return true;
+    }
     int64_t now = esp_timer_get_time();
     rotcache_maybe_log(now);
     /* v62: one TE period of suppression, not two: at a 60 fps
@@ -1310,7 +1418,7 @@ bool muse_lcd_bands_rotate_refresh(void)
  * The TE phase lead (300 us) is still the borrowed same-glass
  * value, uncalibrated on this board.
  */
-enum { PRES_CLS_WHOLE = 0, PRES_CLS_ROT = 1, PRES_CLS_ROT_SMOOTH = 2, PRES_CLS_PARTIAL = 3 };
+enum { PRES_CLS_WHOLE = 0, PRES_CLS_ROT = 1, PRES_CLS_ROT_SETTLED = 2, PRES_CLS_PARTIAL = 3 };
 static uint32_t s_pres_presented, s_pres_completed, s_pres_dropped, s_pres_dropped_mid;
 static uint32_t s_pres_stopped_mid, s_pres_late_pieces, s_pres_no_te;
 static int64_t s_pres_last_target;       /* planned start of the last presented frame */
@@ -1318,12 +1426,19 @@ static int s_pres_last_gear = 2;         /* gear that frame presented at (slot s
 static int s_pres_gear_whole = 2;        /* TE periods per whole-frame present, latest class */
 /* Service budget per class, us (see header). Priors are honest
  * upper guesses, not aspirations: whole = PSRAM memcpy + ~13 ms
- * wire at 80 MHz overlapped; rot adds nearest sampling; smooth
- * adds edge bilinear. Each starts at gear 2 and learns down to
- * gear 1 only on measured evidence, or up to gear 3. */
-static int64_t s_pres_budget[3] = { 20000, 24000, 34000 };
+ * wire at 80 MHz overlapped; rot (1.20) adds threshold-flat /
+ * edge-bilinear sampling for the whole turn; settled tightens
+ * the flat test to exact equality, so more pixels blend. Each
+ * starts at gear 2 and learns down to gear 1 only on measured
+ * evidence, or up to gear 3. 1.20: this gear choice is the ONLY
+ * over-budget response -- sharpness is never traded for rate. */
+static int64_t s_pres_budget[3] = { 20000, 26000, 32000 };
 static int64_t s_pres_partial_ns = 45;   /* ns per byte, partial bands */
 static int64_t s_pres_fill_avg;          /* us of fill per whole frame, EWMA */
+/* 1.20 windowed rotated-fill stats for the present log: avg/max
+ * over completed rot/settled frames since the last log line. */
+static int64_t s_pres_rot_fill_sum, s_pres_rot_fill_max;
+static uint32_t s_pres_rot_fill_n;
 static int64_t s_pres_interval_sum, s_pres_interval_min, s_pres_interval_max;
 static uint32_t s_pres_interval_n;
 static int64_t s_pres_dur_sum, s_pres_dur_min, s_pres_dur_max;   /* actual whole-frame duration */
@@ -1333,6 +1448,7 @@ static int64_t s_pres_log_us;
 static uint32_t s_pres_logged_presented, s_pres_logged_dropped, s_pres_logged_mid, s_pres_logged_stopped;
 /* The frame on the wire, for budget learning when the next arrives. */
 static bool s_cur_present_valid;
+static bool s_cur_slide;                 /* settings-slide frame: cheaper service, do not learn from it */
 static bool s_cur_stopped;               /* stopped mid-frame for a non-deadline reason */
 static int s_cur_class;
 static size_t s_cur_bytes;
@@ -1374,10 +1490,15 @@ static void present_log_maybe(int64_t now, int64_t p, int64_t scan)
     /* Acceptance: dropped-mid must stay 0 (no deadline abort
      * after the first piece exists in v62); presented-completed
      * is at most the frame on the wire. */
-    ESP_LOGI(TAG, "1.08 present: presented %u completed %u dropped %u dropped-mid %u stopped-mid %u "
+    /* 1.20 acceptance read: gear + late-pieces say whether the
+     * clear turn fits its slot; rot-fill avg/max and edge% say
+     * what the sampler costs on this scene. */
+    ESP_LOGI(TAG, "1.20 present: presented %u completed %u dropped %u dropped-mid %u stopped-mid %u "
              "late-pieces %u no-te %u gear %d period %lld us blank %lld us "
              "interval avg/min/max %lld/%lld/%lld us dur avg/min/max %lld/%lld/%lld us service-avg %lld us "
-             "budget whole/rot/smooth %lld/%lld/%lld us partial %lld ns/B fill-avg %lld us",
+             "budget whole/rot/settled %lld/%lld/%lld us partial %lld ns/B fill-avg %lld us "
+             "rot-fill avg/max %lld/%lld us edge %u%% (%u/%u px) rot moving/settled %u/%u "
+             "slide %d slide-partial-dropped %u",
              (unsigned)s_pres_presented, (unsigned)s_pres_completed, (unsigned)s_pres_dropped,
              (unsigned)s_pres_dropped_mid, (unsigned)s_pres_stopped_mid,
              (unsigned)s_pres_late_pieces, (unsigned)s_pres_no_te, s_pres_gear_whole,
@@ -1388,12 +1509,21 @@ static void present_log_maybe(int64_t now, int64_t p, int64_t scan)
              (long long)s_pres_dur_min, (long long)s_pres_dur_max,
              (long long)(s_pres_dur_n ? s_pres_service_sum / s_pres_dur_n : 0),
              (long long)s_pres_budget[PRES_CLS_WHOLE], (long long)s_pres_budget[PRES_CLS_ROT],
-             (long long)s_pres_budget[PRES_CLS_ROT_SMOOTH], (long long)s_pres_partial_ns,
-             (long long)s_pres_fill_avg);
+             (long long)s_pres_budget[PRES_CLS_ROT_SETTLED], (long long)s_pres_partial_ns,
+             (long long)s_pres_fill_avg,
+             (long long)(s_pres_rot_fill_n ? s_pres_rot_fill_sum / s_pres_rot_fill_n : 0),
+             (long long)s_pres_rot_fill_max,
+             (unsigned)(s_rot_disc_px ? (uint64_t)s_rot_edge_px * 100 / s_rot_disc_px : 0),
+             (unsigned)s_rot_edge_px, (unsigned)s_rot_disc_px,
+             (unsigned)s_rot_moving_n, (unsigned)s_rot_settled_n,
+             (int)muse_ui_settings_sliding(), (unsigned)s_slide_partial_dropped);
     s_pres_interval_sum = s_pres_interval_min = s_pres_interval_max = 0;
     s_pres_interval_n = 0;
     s_pres_dur_sum = s_pres_dur_min = s_pres_dur_max = s_pres_service_sum = 0;
     s_pres_dur_n = 0;
+    s_pres_rot_fill_sum = s_pres_rot_fill_max = 0;
+    s_pres_rot_fill_n = 0;
+    s_rot_edge_px = s_rot_disc_px = 0;
 }
 
 /* Learn from the frame before, whatever happened to it: a late
@@ -1431,6 +1561,10 @@ static void present_learn_previous(void)
         dur = dur * s_cur_rows_total / s_cur_rows_sent;
     }
     if (service <= 0 || service > 200000) return;
+    /* Slide service (nearest fill, frozen scene) must not teach the
+     * budget down: the first bilinear frame after the slide would
+     * be admitted at a gear it cannot hold and land late. */
+    if (s_cur_slide) return;
     if (s_cur_class == PRES_CLS_PARTIAL) {
         if (s_cur_bytes && !s_cur_stopped) {
             int64_t ns = service * 1000 / (int64_t)s_cur_bytes;
@@ -1447,6 +1581,11 @@ static void present_learn_previous(void)
     s_pres_budget[s_cur_class] = b < 6000 ? 6000 : b > 80000 ? 80000 : b;
     if (s_cur_fill_us > 0 && !s_cur_stopped) {
         s_pres_fill_avg = s_pres_fill_avg ? (s_pres_fill_avg * 3 + s_cur_fill_us) / 4 : s_cur_fill_us;
+        if (s_cur_class == PRES_CLS_ROT || s_cur_class == PRES_CLS_ROT_SETTLED) {
+            s_pres_rot_fill_sum += s_cur_fill_us;
+            if (s_cur_fill_us > s_pres_rot_fill_max) s_pres_rot_fill_max = s_cur_fill_us;
+            s_pres_rot_fill_n++;
+        }
     }
 }
 
@@ -1457,13 +1596,13 @@ static int64_t ceil_div_pos(int64_t a, int64_t b)
 
 /* Decide when (or whether) this frame presents. No waiting here:
  * the caller prefills the first piece, then waits for target. */
-static void present_plan(const band_t *b, bool whole, bool rot_on, bool rot_smooth, size_t bytes,
+static void present_plan(const band_t *b, bool whole, bool rot_on, bool rot_settled, size_t bytes,
                          present_plan_t *plan)
 {
     int64_t now = esp_timer_get_time();
     memset(plan, 0, sizeof(*plan));
     plan->cls = !whole ? PRES_CLS_PARTIAL
-                : rot_on ? (rot_smooth ? PRES_CLS_ROT_SMOOTH : PRES_CLS_ROT) : PRES_CLS_WHOLE;
+                : rot_on ? (rot_settled ? PRES_CLS_ROT_SETTLED : PRES_CLS_ROT) : PRES_CLS_WHOLE;
     plan->budget = whole ? s_pres_budget[plan->cls]
                          : 600 + (int64_t)bytes * s_pres_partial_ns / 1000;
     plan->target = now;
@@ -1486,6 +1625,20 @@ static void present_plan(const band_t *b, bool whole, bool rot_on, bool rot_smoo
          * presents at 30/20 fps. Even past gear 3 the frame
          * presents whole -- late pieces are counted, not cut. */
         plan->gear = plan->budget <= p - 300 ? 1 : plan->budget <= 2 * p - 300 ? 2 : 3;
+        if (muse_ui_settings_sliding()) {
+            /* Gear lock for the slide: gear 1 (16.8 ms) cannot hold
+             * wire (~13 ms) + fill + render, gear 3 wastes the drag;
+             * re-judging per frame as budgets/classes move is what
+             * made intervals jump 16/33/50 ms. Gear 2 = 30 fps,
+             * one stable slot the frozen-layer service fits. */
+            plan->gear = 2;
+            /* Slide service is cheaper than the learned class budget
+             * (nearest fill, frozen scene); cap the budget the start
+             * window is sized from, or an inflated budget shrinks
+             * the window and content rolls a whole slot. Chase
+             * pacing still keeps pieces behind the scan. */
+            if (plan->budget > 20000) plan->budget = 20000;
+        }
         s_pres_gear_whole = plan->gear;
         plan->chase = true;
         int64_t span = plan->gear * p - plan->budget - CHASE_BEHIND_US - 500;
@@ -1645,7 +1798,7 @@ static void send_band_pieces(const band_t *b, int *k)
     rot.on = rot.on && whole;
     present_plan_t plan;
     SEND_AT("present scheduler");
-    present_plan(b, whole, rot.on, rot.smooth, bytes, &plan);
+    present_plan(b, whole, rot.on, rot.settled, bytes, &plan);
     int rows = (int)(s_chunk_bytes / row) & ~1;
     if (rows < 2) rows = 2;
     s_chunks_out = (b->y2 - b->y1 + rows - 1) / rows;
@@ -1672,6 +1825,7 @@ static void send_band_pieces(const band_t *b, int *k)
         }
     }
     s_cur_class = plan.cls;
+    s_cur_slide = muse_ui_settings_sliding();
     s_cur_bytes = bytes;
     s_cur_first_tx = 0;
     s_cur_fill_us = 0;

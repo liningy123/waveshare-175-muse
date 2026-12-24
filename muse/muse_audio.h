@@ -107,5 +107,10 @@ float muse_audio_level(const int16_t *mono, size_t frames);
 
 /* Short UI chirp: rising for "go", falling for "done". */
 void muse_audio_chirp(int rising);
+/* 1.17 settings-wheel detent tick: non-blocking, coalesced, quiet.
+ * Safe to call from the LVGL task on every item crossing; the click
+ * itself plays on a low-priority core-0 task so touch never waits
+ * on the speaker. Callers skip it during calls/speech. */
+void muse_audio_tick(void);
 /* Two-note "ping" for a reply that just arrived. */
 void muse_audio_notify(void);

@@ -84,6 +84,7 @@ extern "C" {
 }
 #include "muse_chat_priv.h"
 #include "muse_options.h"
+#include "muse_text.h"   /* 1.20: muse_text_strip_system (red line) */
 #include "sdkconfig.h"
 #if CONFIG_MUSE_REALTIME_VOICE
 #include "muse_voice_call_priv.h"
@@ -298,8 +299,15 @@ struct msg_t {
     char id[80];
     size_t len;              /* reply text length so far */
     size_t console_bytes;    /* raw text sent to the typed chat reader */
-    uint8_t marker_prefix;   /* potential opening delimiter held across deltas */
-    bool inside_marker, closing_bracket;
+    bool inside_marker, closing_bracket;   /* in a [[hatch_widget:...]] span */
+    /* 1.20 (ning red line): a potential system marker/line prefix held
+     * across deltas (sys_kind 1 = bracket marker, 2 = system line), and
+     * the drop states once one is confirmed. See append_text. */
+    char sys_held[32];
+    uint8_t sys_len, sys_kind;
+    bool inside_system;      /* in a system English tail: drop to the end */
+    bool inside_sys_line;    /* in a known system line: drop to its newline */
+    bool at_line_start = true;
     char tail[128];          /* its last characters, for the caption */
     bool done;
     bool emptied;            /* its final emptied it on purpose: nothing streamed after counts */
@@ -2101,34 +2109,171 @@ static void append_visible(msg_t &m, const char *text, size_t add)
 
 static constexpr char widget_open[] = "[[hatch_widget:";
 
-/* Only visible spans enter the caption buffer, its fallback tail and its timing. */
+/* 1.20: keep in sync with muse_text.c's SYS_TAIL / SYS_LINE (the
+ * whole-text filter at the display/speech choke points). */
+static const char *const sys_tail[] = {
+    "[usage]", "[system]", "[context]", "[instructions]", "[instruction]",
+    "[developer]", "[tool]", "[tool_result]", "[tool_use]", "[function_call]",
+    "[subagent", "[begin external content", "[begin user context",
+    "<system-reminder>", "[system-reminder]",
+};
+static const char *const sys_line[] = {
+    "context_tokens", "input_tokens", "output_tokens", "total_tokens",
+    "cache_read_input_tokens", "cache_creation_input_tokens",
+    "choices shown", "embed_token", "hatch_widget",
+    "tool_result", "tool_use",
+};
+
+static char sys_lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c; }
+
+/* Held prefix + c against one marker: 2 = completes it, 1 = still a
+ * proper prefix of it, 0 = no match. Case-insensitive. */
+static int sys_match(const msg_t &m, char c, const char *marker)
+{
+    size_t n = strlen(marker);
+    if ((size_t)m.sys_len + 1 > n) return 0;
+    for (size_t i = 0; i < m.sys_len; i++) {
+        if (sys_lower(m.sys_held[i]) != sys_lower(marker[i])) return 0;
+    }
+    if (sys_lower(c) != sys_lower(marker[m.sys_len])) return 0;
+    return (size_t)m.sys_len + 1 == n ? 2 : 1;
+}
+
+static void sys_flush(msg_t &m)
+{
+    append_visible(m, m.sys_held, m.sys_len);
+    m.at_line_start = m.sys_len && m.sys_held[m.sys_len - 1] == '\n';
+    m.sys_len = m.sys_kind = 0;
+}
+
+/*
+ * Only visible spans enter the caption buffer, its fallback tail and its
+ * timing. 1.18/1.20 (ning, red line: never read system English aloud):
+ * the system's appended English segments never enter either -- neither
+ * the caption nor the local TTS, which reads this same buffer. A tail
+ * marker ([usage], [system], [Subagent..., fences; muse_text.h) drops
+ * the rest of the message, a [[hatch_widget:...]] span and a known
+ * system line (*_tokens=..., "Choices shown...") drop just themselves;
+ * ordinary English before/around them stays. A marker glued to a word
+ * character ("my[system]") is prose. Prefixes split across deltas are
+ * held (sys_held) until they match or turn out to be text.
+ */
 static void append_text(msg_t &m, const char *p)
 {
     while (*p) {
+        if (m.inside_system) {
+            return;   /* the system tail runs to the message's end */
+        }
+        if (m.inside_sys_line) {
+            if (*p++ == '\n') {
+                m.inside_sys_line = false;
+                m.at_line_start = true;
+            }
+            continue;
+        }
         if (m.inside_marker) {
             bool end = m.closing_bracket && *p == ']';
             m.closing_bracket = *p++ == ']';
             if (end) m.inside_marker = m.closing_bracket = false;
-        } else if (*p == widget_open[m.marker_prefix]) {
-            p++;
-            if (++m.marker_prefix == sizeof(widget_open) - 1) {
-                m.marker_prefix = 0;
-                m.inside_marker = true;
+            continue;
+        }
+        if (m.sys_len) {
+            int best = 0;
+            bool widget = false, line_done = false;
+            if (m.sys_kind == 1) {
+                int w = sys_match(m, *p, widget_open);
+                if (w > best) { best = w; widget = w == 2; }
+                for (const char *t : sys_tail) {
+                    int r = sys_match(m, *p, t);
+                    if (r > best) { best = r; widget = false; }
+                }
+            } else {
+                for (const char *t : sys_line) {
+                    int r = sys_match(m, *p, t);
+                    if (r > best) { best = r; line_done = r == 2; }
+                }
+                /* A completed system-line name needs its separator:
+                 * "context_tokensX" is prose. The separator itself is
+                 * part of the dropped line. */
+                if (!best && m.sys_len) {
+                    for (const char *t : sys_line) {
+                        bool same = strlen(t) == m.sys_len;
+                        for (size_t i = 0; same && i < m.sys_len; i++) {
+                            same = sys_lower(m.sys_held[i]) == sys_lower(t[i]);
+                        }
+                        if (same &&
+                            (*p == '=' || *p == ':' || *p == ' ' || *p == '\t' ||
+                             *p == '\r' || *p == '\n')) {
+                            line_done = true;
+                            best = 2;
+                            break;
+                        }
+                    }
+                }
             }
-        } else if (m.marker_prefix) {
-            /* In "[[[", the last two brackets can still open a marker. */
-            if (m.marker_prefix == 2 && *p == '[') {
-                append_visible(m, widget_open, 1);
+            if (best == 2 && m.sys_kind == 2 && line_done &&
+                (*p == '=' || *p == ':' || *p == ' ' || *p == '\t' ||
+                 *p == '\r' || *p == '\n')) {
+                /* Name was already complete in sys_held; *p is the
+                 * separator (handled by the scan above). */
+                m.sys_len = m.sys_kind = 0;
+                m.inside_sys_line = *p != '\n';
+                m.at_line_start = *p == '\n';
+                p++;
+            } else if (best == 2 && widget) {
+                m.sys_len = m.sys_kind = 0;
+                m.inside_marker = true;
+                m.closing_bracket = false;
+                p++;
+            } else if (best == 2 && m.sys_kind == 1) {
+                m.sys_len = m.sys_kind = 0;
+                m.inside_system = true;
+                return;
+            } else if (best == 1 || (best == 2 && m.sys_kind == 2)) {
+                /* Still a prefix, or a system-line name just completed
+                 * (its separator is judged on the next character). */
+                m.sys_held[m.sys_len++] = *p++;
+            } else {
+                sys_flush(m);   /* not a marker after all: held text, *p rejudged */
+            }
+            continue;
+        }
+        if (*p == '[' || *p == '<') {
+            size_t have = strlen(m.tail);
+            unsigned char before = have ? (unsigned char)m.tail[have - 1] : 0;
+            bool glued = (before >= 'a' && before <= 'z') ||
+                         (before >= 'A' && before <= 'Z') ||
+                         (before >= '0' && before <= '9') || before == '_';
+            if (glued && *p == '[') {
+                append_visible(m, p, 1);
+                m.at_line_start = false;
                 p++;
             } else {
-                append_visible(m, widget_open, m.marker_prefix);
-                m.marker_prefix = 0;
+                m.sys_held[0] = *p++;
+                m.sys_len = 1;
+                m.sys_kind = 1;
             }
-        } else {
-            size_t n = strcspn(p, "[");
-            append_visible(m, p, n);
-            p += n;
+            continue;
         }
+        if (m.at_line_start && (*p == ' ' || *p == '\t')) {
+            append_visible(m, p, 1);   /* blanks: still at the line's start */
+            p++;
+            continue;
+        }
+        if (m.at_line_start && ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z'))) {
+            m.sys_held[0] = *p++;
+            m.sys_len = 1;
+            m.sys_kind = 2;
+            continue;
+        }
+        size_t n = strcspn(p, "[<");
+        /* Stop after a newline so the next line's start is judged for
+         * a system line/marker instead of being swept up in bulk. */
+        const char *nl = strchr(p, '\n');
+        if (nl && (size_t)(nl - p) < n) n = (size_t)(nl - p) + 1;
+        append_visible(m, p, n);
+        m.at_line_start = n && p[n - 1] == '\n';
+        p += n;
     }
 }
 
@@ -2202,7 +2347,9 @@ static void forget_reply_text(int i)
     msg_t &m = s_turn.msgs[i];
     m.len = 0;
     m.tail[0] = '\0';
-    m.marker_prefix = 0;
+    m.sys_len = m.sys_kind = 0;
+    m.inside_system = m.inside_sys_line = false;
+    m.at_line_start = true;
     m.inside_marker = m.closing_bracket = false;
     if (s_turn.texts) {
         s_turn.texts[i * TEXT_MAX] = '\0';
@@ -2280,18 +2427,20 @@ static void message_done(int i, const char *final_text, bool row = false)
         return;
     }
     if (emptied) {
-        if (m.len || m.marker_prefix || m.inside_marker) {
+        if (m.len || m.sys_len || m.inside_marker || m.inside_system) {
             ESP_LOGI(TAG, "message %s emptied by its final: dropping %u streamed chars", m.id, (unsigned)m.len);
             forget_reply_text(i);
         }
         m.emptied = true;
     }
-    if (!s_turn.text && !m.len && !m.marker_prefix && !m.inside_marker && final_text && *final_text) {
+    if (!s_turn.text && !m.len && !m.sys_len && !m.inside_marker && !m.inside_system && final_text && *final_text) {
         append_text(m, final_text);
     }
-    if (m.marker_prefix) {
-        append_visible(m, widget_open, m.marker_prefix);
-        m.marker_prefix = 0;
+    if (m.sys_len) {
+        /* A held prefix that never completed is text (a lone "[usa" or
+         * a line's first word), unless a system tail already took it. */
+        if (!m.inside_system && !m.inside_sys_line) sys_flush(m);
+        else m.sys_len = m.sys_kind = 0;
     }
     m.done = true;
     mark(M_DONE);
@@ -2303,11 +2452,12 @@ static void message_done(int i, const char *final_text, bool row = false)
     bool review_truncated = !(final_text && final_text[0]) && review && m.len > strlen(review);
     if (strcmp(m.id, "local-notice")) {
         char *visible = nullptr;
-        if (review && strstr(review, "[[hatch_widget:")) {
+        if (review && (strstr(review, "[[hatch_widget:") || strchr(review, '['))) {
             visible = static_cast<char *>(psram_alloc(strlen(review) + 1));
             if (visible) {
                 strlcpy(visible, review, strlen(review) + 1);
                 remove_widget_marker(visible);
+                muse_text_strip_system(visible);   /* 1.20 red line */
             }
             if (visible) {
                 review = visible;
@@ -2786,7 +2936,9 @@ static bool proactive_event(const char *event, cJSON *payload, cJSON *line)
     bool was_asleep = muse_state_asleep();
     muse_state_set_asleep(false);
     muse_state_poke();
-    muse_ui_notify_show("Muse", p, 30);   /* v39: auto-dismiss after 30 s (tap closes sooner) */
+    /* Settings > Display > Notification time (30 s default); the
+     * card chirps for the same span, a tap closes both sooner. */
+    muse_ui_notify_show("Muse", p, muse_settings_notify_s());
     id_remember(s_push_done, &s_npush_done, id);
     strlcpy(s_push_card_id, id, sizeof(s_push_card_id));   /* 1.03: tap clears this push */
     s_push_card_gen = s_turn.gen;
@@ -2819,6 +2971,7 @@ static bool proactive_event(const char *event, cJSON *payload, cJSON *line)
     if (kept) {
         memcpy(kept, p, n);
         kept[n] = '\0';
+        muse_text_strip_system(kept);   /* 1.20 red line: held push is spoken */
     }
     const char *parent = parent_id(payload);
     cJSON *row = cJSON_CreateObject();
@@ -3110,6 +3263,7 @@ static void on_event(cJSON *line)
     if (!strcmp(event, "widget.state_updated")) {
         bool took = muse_options_receive(payload);
         ESP_LOGI(TAG, "widget.state_updated: %s", took ? "applied, card syncs" : "not applied");
+        (void)took;
         return;
     }
     if (!strcmp(event, "message.user")) {

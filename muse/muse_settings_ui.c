@@ -53,6 +53,7 @@
 #include "muse_passcode_ui.h"
 #include "muse_sd175.h"
 #include "muse_bambu175.h"
+#include "muse_ota175.h"
 #if CONFIG_MUSE_ROTATE175
 #include "muse_rotate175.h"
 #endif
@@ -254,8 +255,16 @@ static lv_obj_t *s_facep;                                   /* Watch face */
 #if CONFIG_MUSE_BAMBU175
 static lv_obj_t *s_clockp;                                  /* v46 clock style picker */
 static lv_obj_t *s_clock_checks[1];
-static lv_obj_t *s_clock_rows[1];                           /* v48 magnetic/elastic picker */
-static lv_obj_t *s_clock_list;
+static lv_obj_t *s_clock_style_val;                         /* Display page's Clock style value */
+static lv_obj_t *s_rotatep, *s_printerp;                    /* 1.16: Rotation / 3D printer options */
+static lv_obj_t *s_rotate_checks[3];
+static lv_obj_t *s_printer_sw, *s_printer_host_val, *s_printer_token_val;
+static lv_obj_t *s_ota_val;                                 /* 1.16: About page's Wireless update value */
+static lv_obj_t *s_notify_val;                              /* Display page's Notification time value */
+static void on_ota175(lv_event_t *e);
+#endif
+#if CONFIG_MUSE_ROTATE175
+static lv_obj_t *s_rotate_mode_val;                         /* Display page's Rotation mode value */
 #endif
 static lv_obj_t *s_about_reset;
 /* Developer mode (muse_settings_developer()): five taps on About's FW
@@ -461,7 +470,7 @@ static void set_text(lv_obj_t *l, const char *text)
         muse_text_has_cjk(text)) {
         lv_obj_set_style_text_font(l, want, 0);
         /* 1.06: the label height was fixed for the creation font
-         * (Montserrat16, ~19 px); MiSans20 needs its 24 px line or
+         * (Montserrat16, ~19 px); The 20 px CJK font needs its 24 px line or
          * glyphs clip top/bottom (settings value column mosaic,
          * e.g. the connected-state value). */
         lv_obj_set_height(l, lv_font_get_line_height(want));
@@ -473,6 +482,29 @@ static void set_text(lv_obj_t *l, const char *text)
     if (strcmp(lv_label_get_text(l), text) != 0) {
         lv_label_set_text(l, text);
     }
+}
+
+/* 1.15: the firmware version shown in Settings (home About row and the
+ * About page FW row) comes from esp32/version.txt via the app
+ * description; bump that one file per release. Strip the build's
+ * "+g<hash>.dirty" suffix so the row reads just "1.15", not a long
+ * string the value column truncates. */
+static const char *fw_version(void)
+{
+    static char buf[24];
+    const char *v = esp_app_get_description()->version;
+    size_t n = strcspn(v, "+");
+    if (n >= sizeof(buf)) {
+        n = sizeof(buf) - 1;
+    }
+    memcpy(buf, v, n);
+    buf[n] = '\0';
+    /* version.txt is MAJOR.MINOR.PATCH (1.15.0); ning's releases are
+     * MAJOR.MINOR (1.15), so drop a trailing ".0". */
+    if (n > 2 && !strcmp(buf + n - 2, ".0")) {
+        buf[n - 2] = '\0';
+    }
+    return buf;
 }
 
 static lv_obj_t *note(lv_obj_t *list, const char *text)
@@ -519,6 +551,233 @@ static void nav_tap_attach(lv_obj_t *c, lv_event_cb_t cb, void *user)
         lv_obj_add_event_cb(c, on_nav_tap_pressed, LV_EVENT_PRESSED, user);
         lv_obj_add_event_cb(c, on_nav_tap_released, LV_EVENT_RELEASED, user);
         lv_obj_set_ext_click_area(c, 8);
+    }
+}
+#endif
+
+#if CONFIG_MUSE_BAMBU175
+/*
+ * 1.16 (ning, preview approved): the round-screen wheel for every
+ * Settings list on the 466 panel. A fixed highlight band and a small
+ * pointer sit at the screen centre (overlay on the page, they do not
+ * scroll); list items scale/fade by their distance from the centre
+ * (centre largest and brightest, neighbours stepwise smaller and
+ * dimmer), follow the finger 1:1 while scrolling, and magnetically
+ * seat the nearest item into the band on release -- the clock-style
+ * picker's v48 snap generalised to page() lists. Top/bottom padding
+ * (in page()) lets the first and last items reach the centre. The
+ * text/keyboard page never goes through page(), so it is untouched;
+ * horizontal drag-back (s_nav_claimed) suppresses the snap. Only the
+ * 466 round panel: other boards keep the plain list.
+ */
+static bool wheel_on(void)
+{
+    return muse_board->round && muse_board->width == 466 && muse_board->height == 466;
+}
+
+static int wheel_center_y(void)
+{
+    return muse_board->height / 2;
+}
+
+/* 1.17 (ning: smoothness first, memory is the priority, style
+ * second): NO per-row transform scale -- LVGL software-transforms
+ * resample every row every scroll frame and that was the settings
+ * lag. Static tiers instead: opacity by distance tier only, set
+ * only when the tier changes, and only for rows on screen. Rows
+ * are transparent (card()) with centred text, so there is no
+ * square card to resample in the first place; the centre item is
+ * picked out by the fixed capsule band + pointer (page()). */
+static lv_obj_t *s_wheel_seated;   /* item nearest the band, for the detent tick */
+static bool s_wheel_tick_arm;      /* a scroll event is applying: crossings tick */
+
+static void wheel_tick(void)
+{
+    /* Quiet during calls/speech/listening: the tick must never
+     * interleave with reply audio on the speaker DMA. */
+    muse_mode_t m = muse_state_mode(NULL);
+    if (m == MUSE_MODE_SPEAKING || m == MUSE_MODE_LISTENING || muse_voice_in_call()) {
+        return;
+    }
+    muse_audio_tick();
+}
+
+static void wheel_apply_item(lv_obj_t *item, lv_obj_t **best, int *best_dy)
+{
+    lv_area_t a;
+    lv_obj_get_coords(item, &a);
+    if (a.y2 < 0 || a.y1 > muse_board->height) {
+        return;   /* off screen: no style work at all */
+    }
+    int dy = (a.y1 + a.y2) / 2 - wheel_center_y();
+    int tier = (abs(dy) + (s_row_h + s_gap) / 2) / (s_row_h + s_gap);
+    if (tier > 3) tier = 3;
+    static const lv_opa_t tier_opa[4] = { LV_OPA_COVER, 205, 150, 100 };
+    if (lv_obj_get_style_opa(item, 0) != tier_opa[tier]) {
+        lv_obj_set_style_opa(item, tier_opa[tier], 0);
+        /* 1.18 (ning): left-aligned rows inset by the circle's chord
+         * at their tier -- centre rows use the full width, rows near
+         * the top/bottom curve step in. Set only on a tier change
+         * (this branch), never per scroll frame, so no layout thrash. */
+        static const int tier_inset[4] = { 0, 10, 44, 96 };
+        if (!lv_obj_check_type(item, &lv_label_class)) {
+            lv_obj_set_style_pad_hor(item, s_pad + tier_inset[tier], 0);
+        }
+    }
+    if (!lv_obj_check_type(item, &lv_label_class) && abs(dy) < abs(*best_dy)) {
+        *best = item;
+        *best_dy = dy;
+    }
+}
+
+/* A column() container inside the list (Wi-Fi saved/scan rows): its
+ * rows are the wheel items, not the container as a whole. Cards are
+ * flex rows, sliders/notes are not flex columns, so this only
+ * matches column(). */
+static bool wheel_is_column(lv_obj_t *o)
+{
+    return lv_obj_get_child_count(o) > 0 &&
+           lv_obj_get_style_flex_flow(o, 0) == LV_FLEX_FLOW_COLUMN;
+}
+
+static void wheel_walk(lv_obj_t *parent, lv_obj_t **best, int *best_dy)
+{
+    uint32_t n = lv_obj_get_child_count(parent);
+    for (uint32_t i = 0; i < n; i++) {
+        lv_obj_t *child = lv_obj_get_child(parent, i);
+        if (lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN) || lv_obj_get_height(child) < 8) {
+            continue;   /* hidden rows, empty Wi-Fi columns */
+        }
+        if (wheel_is_column(child)) {
+            wheel_walk(child, best, best_dy);
+        } else {
+            wheel_apply_item(child, best, best_dy);
+        }
+    }
+}
+
+static void wheel_apply(lv_obj_t *list)
+{
+    if (!list || !wheel_on()) {
+        return;
+    }
+    lv_obj_t *best = NULL;
+    int best_dy = 1 << 28;
+    wheel_walk(list, &best, &best_dy);
+    if (best && best != s_wheel_seated) {
+        bool crossing = s_wheel_seated != NULL && s_wheel_tick_arm;
+        s_wheel_seated = best;
+        if (crossing) {
+            wheel_tick();   /* one detent "da" per item crossed */
+        }
+    }
+}
+
+static lv_obj_t *s_wheel_best;
+static int s_wheel_best_dy;
+
+static void wheel_snap_walk(lv_obj_t *parent)
+{
+    uint32_t n = lv_obj_get_child_count(parent);
+    for (uint32_t i = 0; i < n; i++) {
+        lv_obj_t *child = lv_obj_get_child(parent, i);
+        if (lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN) || lv_obj_get_height(child) < 8) {
+            continue;
+        }
+        if (wheel_is_column(child)) {
+            wheel_snap_walk(child);
+            continue;
+        }
+        if (lv_obj_check_type(child, &lv_label_class)) {
+            continue;   /* notes scale/fade but are never the seat */
+        }
+        lv_area_t a;
+        lv_obj_get_coords(child, &a);
+        int dy = (a.y1 + a.y2) / 2 - wheel_center_y();
+        if (abs(dy) < abs(s_wheel_best_dy)) {
+            s_wheel_best = child;
+            s_wheel_best_dy = dy;
+        }
+    }
+}
+
+static void wheel_snap(lv_obj_t *list, bool anim)
+{
+    if (!list || !wheel_on() || s_nav_claimed) {
+        return;
+    }
+    s_wheel_best = NULL;
+    s_wheel_best_dy = 1 << 28;
+    wheel_snap_walk(list);
+    if (!s_wheel_best || abs(s_wheel_best_dy) <= 2) {
+        wheel_apply(list);
+        return;
+    }
+    int y = lv_obj_get_scroll_y(list);
+    int target = y + s_wheel_best_dy;
+    int max_y = y + lv_obj_get_scroll_bottom(list);
+    if (target < 0) target = 0;
+    if (target > max_y) target = max_y;
+    if (abs(target - y) > 2) {
+        lv_obj_scroll_to_y(list, target, anim ? LV_ANIM_ON : LV_ANIM_OFF);
+    }
+    wheel_apply(list);
+}
+
+static void on_wheel_scroll(lv_event_t *e)
+{
+    s_wheel_tick_arm = true;
+    wheel_apply(lv_event_get_target(e));
+    s_wheel_tick_arm = false;
+}
+
+static void on_wheel_scroll_end(lv_event_t *e)
+{
+    wheel_snap(lv_event_get_target(e), true);
+}
+
+/* The page's list: its one scrollable child (title hit area, band and
+ * pointer are not scrollable). */
+static lv_obj_t *wheel_list_of(lv_obj_t *p)
+{
+    if (!p) {
+        return NULL;
+    }
+    uint32_t n = lv_obj_get_child_count(p);
+    for (uint32_t i = 0; i < n; i++) {
+        lv_obj_t *child = lv_obj_get_child(p, i);
+        if (lv_obj_has_flag(child, LV_OBJ_FLAG_SCROLLABLE)) {
+            return child;
+        }
+    }
+    return NULL;
+}
+
+/* 1.17 (ning): a freshly built page opens FULL -- the first item
+ * up top, the band highlighting whatever sits in the middle --
+ * not with the first item seated in the band and half the circle
+ * empty. The top/bottom padding still lets the first/last item be
+ * slid into the band. First row centre lands ~118 px down (the
+ * approved 466 preview), title above it. */
+static void wheel_initial(lv_obj_t *p)
+{
+    lv_obj_t *list = wheel_list_of(p);
+    if (list && wheel_on()) {
+        lv_obj_update_layout(list);
+        int pad_top = lv_obj_get_style_pad_top(list, 0);
+        int first_center_at0 = s_list_top + pad_top + s_row_h / 2;
+        int scroll = first_center_at0 - 118;
+        int max_y = lv_obj_get_scroll_y(list) + lv_obj_get_scroll_bottom(list);
+        if (scroll < 0) scroll = 0;
+        if (scroll > max_y) scroll = max_y;
+        s_wheel_seated = NULL;   /* opening a page never ticks */
+        lv_obj_scroll_to_y(list, scroll, LV_ANIM_OFF);
+        lv_obj_update_layout(list);
+        wheel_apply(list);
+        ESP_LOGI("muse_settings_ui",
+                 "1.18 wheel open: scroll %d free PSRAM %u largest %u",
+                 scroll, (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
     }
 }
 #endif
@@ -629,8 +888,47 @@ static lv_obj_t *page(lv_obj_t *tile, const char *title, bool back, lv_obj_t **l
      * keep gliding to the last row after release, so the row he
      * wanted shot past and the last one got mistapped. The list
      * now follows the finger 1:1, holds where it is held, and
-     * stops dead on release. */
+     * stops dead on release. (1.16: the wheel's snap on release
+     * replaces the dead stop; still no momentum/elastic glide.) */
     lv_obj_remove_flag(list, LV_OBJ_FLAG_SCROLL_MOMENTUM | LV_OBJ_FLAG_SCROLL_ELASTIC);
+    if (wheel_on()) {
+        /* 1.16 wheel: pad top/bottom so the first and last items can
+         * scroll to the screen centre (the band). Centre is
+         * height/2; the list starts at list_top. */
+        int center_local = wheel_center_y() - list_top;
+        int pad_top = center_local - s_row_h / 2;
+        int pad_bottom = (muse_board->height - list_top) - center_local - s_row_h / 2;
+        lv_obj_set_style_pad_top(list, pad_top > 0 ? pad_top : 0, 0);
+        lv_obj_set_style_pad_bottom(list, pad_bottom > 0 ? pad_bottom : 0, 0);
+        lv_obj_add_event_cb(list, on_wheel_scroll, LV_EVENT_SCROLL, NULL);
+        lv_obj_add_event_cb(list, on_wheel_scroll_end, LV_EVENT_SCROLL_END, NULL);
+        /* The fixed highlight band + left pointer: overlay on the
+         * page (not in the list), never clickable, so rows under
+         * them still take taps and the drag-back still claims. */
+        /* 1.17 preview: a true capsule (radius = height/2), gold,
+         * 330 wide like the approved mock -- not a rounded square. */
+        lv_obj_t *band = lv_obj_create(p);
+        lv_obj_remove_style_all(band);
+        /* 1.18 (ning: highlight edge looked jagged while scrolling):
+         * even width/height so the capsule lands on whole pixels
+         * (an odd size centres on a half pixel and the border
+         * stair-steps against the moving rows), a 3 px border at
+         * lower opacity and a touch more fill -- the edge reads as
+         * a smooth capsule instead of a 2 px hard outline. */
+        int band_w = s_list_w & ~1, band_h = s_row_h & ~1;
+        lv_obj_set_size(band, band_w, band_h);
+        lv_obj_align(band, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_radius(band, band_h / 2, 0);
+        lv_obj_set_style_bg_color(band, lv_color_hex(0xffd166), 0);
+        lv_obj_set_style_bg_opa(band, 64, 0);
+        lv_obj_set_style_border_width(band, 3, 0);
+        lv_obj_set_style_border_color(band, lv_color_hex(0xffd166), 0);
+        lv_obj_set_style_border_opa(band, 170, 0);
+        lv_obj_remove_flag(band, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t *ptr = label(p, &lv_font_montserrat_20, 0xffd166, LV_SYMBOL_RIGHT);
+        lv_obj_align(ptr, LV_ALIGN_LEFT_MID, (muse_board->width - s_list_w) / 2 - 30, 0);
+        lv_obj_remove_flag(ptr, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    }
 #endif
     *list_out = list;
     return p;
@@ -641,6 +939,27 @@ static lv_obj_t *card(lv_obj_t *list, bool clickable)
     lv_obj_t *c = clickable ? lv_button_create(list) : lv_obj_create(list);
     lv_obj_remove_style_all(c);
     lv_obj_set_size(c, lv_pct(100), s_row_h);
+#if CONFIG_MUSE_BAMBU175
+    if (wheel_on()) {
+        /* 1.17 round wheel: no square card at all -- transparent
+         * row, capsule radius. Nothing opaque to resample or clip
+         * at the circle edge; the fixed band is the only highlight
+         * shape. 1.18 (ning): icon+title LEFT-aligned, value at the
+         * right -- centring every row read as a mess; a straight
+         * left column is orderly and the chord inset (wheel tier)
+         * keeps it off the circle edge. */
+        lv_obj_set_style_radius(c, s_row_h / 2, 0);
+        lv_obj_set_style_bg_opa(c, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_color(c, lv_color_hex(0xffd166), LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(c, LV_OPA_20, LV_STATE_PRESSED);
+        lv_obj_set_style_pad_hor(c, s_pad, 0);
+        lv_obj_set_flex_flow(c, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(c, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(c, s_icon_gap, 0);
+        lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+        return c;
+    }
+#endif
     lv_obj_set_style_radius(c, s_radius, 0);
     lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
     muse_theme_set_style_bg_color(c, lv_color_hex(COLOR_CARD), 0);
@@ -662,7 +981,7 @@ static void center_caps(lv_obj_t *l, int track)
 {
     const lv_font_t *font = lv_obj_get_style_text_font(l, 0);
     lv_font_glyph_dsc_t g;
-    /* v56: Chinese rows draw in the 16 px CJK font (CJK line
+    /* v56: Chinese rows draw in the 16 px CJK font (its line
      * height 19, Noto was 31), not s_font_label. Centre on the
      * ink of a CJK glyph in the font actually used, not 'H' in a
      * fallback, or the row sits several px low (ning, v55). */
@@ -802,7 +1121,7 @@ static lv_obj_t *row_with(lv_obj_t *list, const char *icon, bool img, const char
     if (sym) lv_obj_remove_flag(sym, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(t, LV_OBJ_FLAG_CLICKABLE);
 #endif
-    lv_obj_set_flex_grow(t, 1);
+    lv_obj_set_flex_grow(t, 1);   /* 1.18: title grows, value sits right */
     lv_obj_set_height(t, lv_font_get_line_height(lv_obj_get_style_text_font(t, 0)));   /* v56: actual (CJK) font */
     lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
     if (value_out) {
@@ -894,15 +1213,22 @@ static void on_switch_row(lv_event_t *e)
 }
 #endif
 
-static lv_obj_t *switch_row(lv_obj_t *list, const char *text, bool on, lv_event_cb_t cb)
+/* 1.14: switch rows for the 175 extras lead with a symbol icon like
+ * the neighbouring rows (ning: 自动旋转/息屏表盘/插电常亮/打印机页
+ * had none). icon NULL keeps the plain row. */
+static lv_obj_t *switch_row_icon(lv_obj_t *list, const char *icon, const char *text, bool on, lv_event_cb_t cb)
 {
 #if CONFIG_MUSE_BAMBU175
     lv_obj_t *c = card(list, true);
 #else
     lv_obj_t *c = card(list, false);
 #endif
+    if (icon) {
+        lv_obj_t *sym = label(c, s_font_label, COLOR_ACCENT, icon);
+        lv_obj_remove_flag(sym, LV_OBJ_FLAG_CLICKABLE);
+    }
     lv_obj_t *t = label(c, stacked_rows() ? &lv_font_montserrat_16 : s_font_label, COLOR_TEXT, text);
-    lv_obj_set_flex_grow(t, 1);
+    lv_obj_set_flex_grow(t, 1);   /* 1.18: title grows, switch sits right */
     lv_obj_remove_flag(t, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_t *sw = lv_switch_create(c);
 #if CONFIG_MUSE_BAMBU175
@@ -928,15 +1254,45 @@ static lv_obj_t *switch_row(lv_obj_t *list, const char *text, bool on, lv_event_
     return sw;
 }
 
+static lv_obj_t *switch_row(lv_obj_t *list, const char *text, bool on, lv_event_cb_t cb)
+{
+    return switch_row_icon(list, NULL, text, on, cb);
+}
+
 static lv_obj_t *button(lv_obj_t *list, const char *text, uint32_t color, lv_event_cb_t cb, lv_obj_t **label_out)
 {
     lv_obj_t *b = card(list, true);
     lv_obj_set_flex_align(b, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     /* A grown list (the millimeter minimums) sets its buttons at the label size. */
-    lv_obj_t *l = label(b, stacked_rows()      ? &lv_font_montserrat_16
-                           : s_menu_factor > 1.0 ? s_font_label
-                                                 : &lv_font_montserrat_20,
-                        color, text);
+    const lv_font_t *bf = stacked_rows()      ? &lv_font_montserrat_16
+                          : s_menu_factor > 1.0 ? s_font_label
+                                                : &lv_font_montserrat_20;
+    lv_obj_t *l;
+#if CONFIG_MUSE_BAMBU175
+    /* 1.20: a leading LVGL symbol (U+F000-F8FF, three UTF-8 bytes) gets
+     * its own Montserrat label and the rest is looked up bare: the
+     * joined string matched no ZH_MENU key (Scan for networks / Sleep
+     * now / Start over stayed English), and the CJK font a Chinese
+     * label switches to has no symbol glyph to draw it with. */
+    const unsigned char *u = (const unsigned char *)text;
+    if (!stacked_rows() && u[0] == 0xEF && u[1] >= 0x80 && u[1] <= 0xA3 &&
+        (u[2] & 0xC0) == 0x80) {
+        char sym[4] = { (char)u[0], (char)u[1], (char)u[2], '\0' };
+        const char *rest = text + 3;
+        while (*rest == ' ') {
+            rest++;
+        }
+        lv_obj_t *ic = label(b, bf, color, sym);
+        lv_obj_remove_flag(ic, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_pad_column(b, 8, 0);
+        l = label(b, bf, color, rest);
+        lv_obj_remove_flag(l, LV_OBJ_FLAG_CLICKABLE);
+    } else {
+        l = label(b, bf, color, text);
+    }
+#else
+    l = label(b, bf, color, text);
+#endif
     if (stacked_rows()) {
         card_grows(b, 48);
         wraps(l, lv_pct(100));
@@ -955,35 +1311,74 @@ static lv_obj_t *slider(lv_obj_t *list, const char *text, int lo, int hi, int va
 {
     lv_obj_t *c = lv_obj_create(list);
     lv_obj_remove_style_all(c);
-    lv_obj_set_size(c, lv_pct(100), LV_SIZE_CONTENT);
-    lv_obj_set_style_pad_hor(c, 8, 0);
-    lv_obj_set_style_pad_ver(c, 6, 0);
     lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+#if CONFIG_MUSE_BAMBU175
+    const bool wheel = wheel_on();
+#else
+    const bool wheel = false;
+#endif
+    /* 1.20 (ning: the volume bar is completely bigger than the
+     * highlight strip): on the wheel every item seats in the fixed
+     * capsule band (s_list_w x s_row_h, 330x58 on the 466), but a
+     * slider item was ~77 px tall (label line, bar at y=40, spacer
+     * at 64), so it spilled above and below the capsule. On the
+     * wheel the item is exactly one row tall, like a card: label and
+     * value on the top line (CJK 20, 24 px line), the bar under
+     * them at y=30, 12 high with a 6 px knob pad (knob 24..48,
+     * inside the 58), inset by the knob pad each side so the knob
+     * at either end stops at the row padding (s_pad) instead of
+     * crossing the capsule's curved end -- at the bar's centre
+     * (7 px below the band's) the capsule chord still allows
+     * +-164 px, the knob edge reaches +-149. The wheel tier inset
+     * (wheel_apply_item) then steps the whole item in by pad_hor as
+     * it leaves the centre, bar included. Other panels keep the
+     * roomier layout. */
+    lv_obj_set_size(c, lv_pct(100), wheel ? s_row_h : LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(c, wheel ? s_pad : 8, 0);
+    lv_obj_set_style_pad_ver(c, wheel ? 0 : 6, 0);
 
     const lv_font_t *font = stacked_rows() ? &lv_font_montserrat_16 : &lv_font_montserrat_20;
-    label(c, font, COLOR_TEXT, text);
+    lv_obj_t *t = label(c, font, COLOR_TEXT, text);
     lv_obj_t *v = label(c, font, COLOR_ACCENT, "");
-    lv_obj_align(v, LV_ALIGN_TOP_RIGHT, 0, 0);
+    lv_obj_align(v, LV_ALIGN_TOP_RIGHT, 0, wheel ? 2 : 0);
+    if (wheel) {
+        lv_obj_align(t, LV_ALIGN_TOP_LEFT, 0, 2);
+        lv_obj_remove_flag(t, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(v, LV_OBJ_FLAG_CLICKABLE);
+    }
     *value_out = v;
 
     lv_obj_t *s = lv_slider_create(c);
-    lv_obj_set_width(s, lv_pct(94));
+    if (wheel) {
+        lv_obj_set_width(s, lv_pct(96));   /* knob pad each side; % so the tier inset shrinks it too */
+        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 30);
+    } else {
+        lv_obj_set_width(s, lv_pct(94));
+        lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 40);
+    }
     lv_obj_set_height(s, 12);
-    lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 40);
     lv_slider_set_range(s, lo, hi);
     lv_slider_set_value(s, value, LV_ANIM_OFF);
     muse_theme_set_style_bg_color(s, lv_color_hex(0x2a2345), LV_PART_MAIN);
     muse_theme_set_style_bg_color(s, lv_color_hex(COLOR_ACCENT), LV_PART_INDICATOR);
     muse_theme_set_style_bg_color(s, lv_color_hex(COLOR_TEXT), LV_PART_KNOB);
+    lv_obj_set_style_radius(s, 6, LV_PART_MAIN);       /* half the bar height */
+    lv_obj_set_style_radius(s, 6, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(s, LV_RADIUS_CIRCLE, LV_PART_KNOB);
     lv_obj_set_style_pad_all(s, 6, LV_PART_KNOB);
-    lv_obj_set_ext_click_area(s, 16);
+    /* On the wheel keep the touch area inside the row too (bar
+     * 30..42 + 8 = 22..50 of 58), so it cannot steal the
+     * neighbouring rows' taps. */
+    lv_obj_set_ext_click_area(s, wheel ? 8 : 16);
     lv_obj_add_event_cb(s, cb, LV_EVENT_VALUE_CHANGED, NULL);
     lv_obj_add_event_cb(s, cb, LV_EVENT_RELEASED, NULL);
 
-    lv_obj_t *spacer = lv_obj_create(c);   /* room below the slider */
-    lv_obj_remove_style_all(spacer);
-    lv_obj_set_size(spacer, 1, 1);
-    lv_obj_align(spacer, LV_ALIGN_TOP_LEFT, 0, 64);
+    if (!wheel) {
+        lv_obj_t *spacer = lv_obj_create(c);   /* room below the slider */
+        lv_obj_remove_style_all(spacer);
+        lv_obj_set_size(spacer, 1, 1);
+        lv_obj_align(spacer, LV_ALIGN_TOP_LEFT, 0, 64);
+    }
     return s;
 }
 
@@ -1139,13 +1534,23 @@ static void drop(lv_obj_t *p)
         }
     }
 #endif
+    if (p == s_wifi) {
+        /* 1.16: leaving Wi-Fi releases the scan/saved results; the
+         * next open rebuilds both lists from scratch. */
+        memset(s_aps, 0, sizeof(s_aps));
+        memset(s_saved, 0, sizeof(s_saved));
+        s_saved_n = -1;
+        s_shown_scan_gen = UINT32_MAX;
+        s_forget_armed = -1;
+        s_join_ssid[0] = '\0';
+    }
     lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN);
     forget_controls(p);   /* the bench's named controls never point into a freed page */
     lv_obj_t **const pages[] = { &s_wifi, &s_hatch, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
                                  &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
 #if CONFIG_MUSE_BAMBU175
-                                 &s_clockp,
+                                 &s_clockp, &s_rotatep, &s_printerp,
 #endif
 #if CONFIG_MUSE_UI_THEME
                                  &s_appearance,
@@ -1175,7 +1580,7 @@ static void drop_all_but(lv_obj_t *keep)
                                  &s_talk, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
 #if CONFIG_MUSE_BAMBU175
-                                 &s_clockp,
+                                 &s_clockp, &s_rotatep, &s_printerp,
 #endif
 #if CONFIG_MUSE_UI_THEME
                                  &s_appearance,
@@ -1369,11 +1774,22 @@ static void ensure_visible(void)
 
 static void open_page(const page_t *page)
 {
-    if (!*page->obj) {
+    bool fresh = !*page->obj;
+    if (fresh) {
         page->build(s_tile);
     }
     show(*page->obj);
     s_page = page;
+#if CONFIG_MUSE_BAMBU175
+    /* 1.16 wheel: a page built on open starts seated on its first
+     * item; a kept parent page (Display under Rotation) keeps the
+     * seat it was left on, only its scale/fade is refreshed. */
+    if (fresh) {
+        wheel_initial(*page->obj);
+    } else {
+        wheel_apply(wheel_list_of(*page->obj));
+    }
+#endif
     muse_settings_ui_tick(true);
 }
 
@@ -1659,6 +2075,11 @@ static void build_text_page(lv_obj_t *tile)
 
     /* Between the back arrow and its mirror image. */
     s_text_title = label(s_text, settings_font(&lv_font_montserrat_20), COLOR_ACCENT, "");
+#if CONFIG_MUSE_BAMBU175
+    /* 1.13: a Chinese SSID title drew nothing in Montserrat. */
+    lv_obj_set_style_text_font(s_text_title,
+        muse_lang_label_font("\xe5\xaf\x86\xe7\xa0\x81", &lv_font_montserrat_20), 0);
+#endif
     lv_obj_set_width(s_text_title, 150);
     lv_obj_set_style_text_align(s_text_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_text_title, LV_LABEL_LONG_MODE_DOTS);
@@ -1684,6 +2105,20 @@ static void build_text_page(lv_obj_t *tile)
         lv_obj_set_style_anim_duration(s_text_ta, 0, LV_PART_CURSOR | LV_STATE_FOCUSED);
     }
     lv_obj_set_style_text_font(s_text_ta, settings_font(&lv_font_montserrat_16), LV_PART_TEXTAREA_PLACEHOLDER);
+#if CONFIG_MUSE_BAMBU175
+    /* 1.13: password page boxes showed no text -- force the CJK-capable
+     * font (ASCII fallback included) and plain colours on the field,
+     * its placeholder and the Show button. */
+    lv_obj_set_style_text_font(s_text_ta,
+        muse_lang_label_font("\xe5\xaf\x86\xe7\xa0\x81", &lv_font_montserrat_20), 0);
+    lv_obj_set_style_text_font(s_text_ta,
+        muse_lang_label_font("\xe5\xaf\x86\xe7\xa0\x81", &lv_font_montserrat_16),
+        LV_PART_TEXTAREA_PLACEHOLDER);
+    lv_obj_set_style_text_color(s_text_ta, lv_color_hex(COLOR_TEXT), 0);
+    lv_obj_set_style_text_color(s_text_ta, lv_color_hex(0xb8b0d8),
+                                LV_PART_TEXTAREA_PLACEHOLDER);
+    lv_obj_set_style_bg_color(s_text_ta, lv_color_hex(COLOR_CARD), 0);
+#endif
     muse_theme_set_style_text_color(s_text_ta, lv_color_hex(COLOR_DIM), LV_PART_TEXTAREA_PLACEHOLDER);
     lv_obj_add_state(s_text_ta, LV_STATE_FOCUSED);
     if (muse_board->epaper) {
@@ -1897,6 +2332,9 @@ static void on_wifi_proxy(lv_event_t *e) {
     button(list, "Save", COLOR_ACCENT, on_proxy_save, NULL);
     s_proxy_status = note(list, "Cloud connections use this network's proxy. Local traffic stays direct.");
     show(s_proxy);
+#if CONFIG_MUSE_BAMBU175
+    wheel_initial(s_proxy);
+#endif
 }
 
 static void tick_proxy(void) {
@@ -1977,16 +2415,49 @@ static bool rebuild_scan_list(void)
     lv_obj_clean(s_wifi_list);
     for (int i = 0; i < n; i++) {
         lv_obj_t *v;
-        row(s_wifi_list, NULL, s_aps[i].ssid, &v, on_wifi_ap, (void *)(intptr_t)i);
+        lv_obj_t *scan_row = row(s_wifi_list, NULL, s_aps[i].ssid, &v, on_wifi_ap, (void *)(intptr_t)i);
         bool saved = is_saved(s_aps[i].ssid);
         saved_seen |= saved;
         char buf[24];
         if (muse_board->epaper) {
             snprintf(buf, sizeof(buf), "%s", T(saved ? "saved" : s_aps[i].secure ? "secured" : "open"));
         } else {
-            snprintf(buf, sizeof(buf), "%s%d dBm", T(saved ? "saved  " : (s_aps[i].secure ? "" : "open  ")), s_aps[i].rssi);
+            snprintf(buf, sizeof(buf), "%s%d dBm", T(saved ? "saved " : (s_aps[i].secure ? "" : "open ")), s_aps[i].rssi);
         }
-        lv_label_set_text(v, buf);
+        /* 1.14: go through set_text so a Chinese prefix (已保存/开放)
+         * switches the value label to the CJK font; direct
+         * lv_label_set_text left it in Montserrat and drew tofu boxes
+         * before the dBm figure. */
+        set_text(v, buf);
+        if (!stacked_rows()) {
+            /* 1.16: really fix the cut-off signal (1.15's wider
+             * max_width did not take: the SSID label's flex-grow
+             * minimum is its full text width, so a long SSID squeezed
+             * the value back under its max and it dotted). Width
+             * account on the 466 panel: list 330, card padding 16+16,
+             * inner 298. Worst value "已保存 -100 dBm": 3 CJK glyphs
+             * at CJK 20 = 60 px, a space ~5, "-100 dBm" 8 ASCII
+             * glyphs in the 16 px fallback ~72, total ~137. So the
+             * value gets its measured width fixed (min = max =
+             * width, no grow), and the SSID label starts at width 0
+             * with flex-grow, taking only what is left (~298-143-12
+             * gap = ~143) and dotting there instead. */
+            lv_point_t vs;
+            lv_text_get_size(&vs, lv_label_get_text(v), lv_obj_get_style_text_font(v, 0),
+                             0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            int vw = vs.x + 6;
+            int cap = s_list_w - 2 * s_pad - 84;   /* keep >=72 px of SSID + the gap */
+            if (vw > cap) vw = cap;
+            lv_obj_set_width(v, vw);
+            lv_obj_set_style_min_width(v, vw, 0);
+            lv_obj_set_style_max_width(v, vw, 0);
+            lv_obj_set_flex_grow(v, 0);
+            lv_obj_set_style_text_align(v, LV_TEXT_ALIGN_RIGHT, 0);
+            lv_obj_t *t = row_label(scan_row);
+            lv_obj_set_width(t, 0);
+            lv_obj_set_style_min_width(t, 0, 0);
+            lv_obj_set_flex_grow(t, 1);
+        }
     }
     if (gen && !n) {
         note(s_wifi_list, "No networks found");
@@ -2048,7 +2519,7 @@ static void tick_wifi(void)
         strlcpy(buf, T("No saved networks. Scan and pick one."), sizeof(buf));
         break;
     case MUSE_WIFI_CONNECTING:
-        snprintf(buf, sizeof(buf), T("Joining %s\n%s"), w.ssid, w.detail);
+        snprintf(buf, sizeof(buf), T("Joining %s\n%s"), w.ssid, T(w.detail));
         break;
     case MUSE_WIFI_CONNECTED:
         if (muse_board->epaper) {
@@ -2062,7 +2533,7 @@ static void tick_wifi(void)
         break;
     case MUSE_WIFI_FAILED:
     default:
-        snprintf(buf, sizeof(buf), T("Couldn't join %s\n%s"), w.ssid, w.detail);
+        snprintf(buf, sizeof(buf), T("Couldn't join %s\n%s"), w.ssid, T(w.detail));
         break;
     }
     set_text(s_wifi_status, buf);
@@ -2075,7 +2546,12 @@ static void tick_wifi(void)
     }
     lv_obj_set_flag(s_wifi_scan_btn, LV_OBJ_FLAG_HIDDEN, !on);
     lv_obj_set_flag(s_wifi_list, LV_OBJ_FLAG_HIDDEN, !on);
+#if CONFIG_MUSE_BAMBU175
+    /* The symbol is its own label (button()); this label is text only. */
+    set_text(s_wifi_scan_lbl, muse_wifi_scanning() ? "Scanning..." : "Scan for networks");
+#else
     set_text(s_wifi_scan_lbl, muse_wifi_scanning() ? "Scanning..." : LV_SYMBOL_REFRESH "  Scan for networks");
+#endif
     rebuild_saved_list();
     tick_saved_list(&w);
     /* The scan found one: join it now rather than at the next look. */
@@ -2183,7 +2659,7 @@ static void tick_hatch(void)
     muse_hatch_status(&h);
     char buf[96];
     if (h.detail[0]) {
-        snprintf(buf, sizeof(buf), "%s\n%s", T(muse_hatch_state_name(h.state)), h.detail);
+        snprintf(buf, sizeof(buf), "%s\n%s", T(muse_hatch_state_name(h.state)), T(h.detail));
     } else {
         strlcpy(buf, muse_hatch_state_name(h.state), sizeof(buf));
     }
@@ -2503,6 +2979,14 @@ static void tick_sound(void)
 /* ---------- Display (brightness and the screen timeout) ---------- */
 
 static void tick_sleep(void);
+#if CONFIG_MUSE_BAMBU175
+static void display175_rows(lv_obj_t *list);   /* 1.16: rotation/clock rows, defined with the 175 pages */
+static const char *clock_style_name(int style);
+static const char *notify_time_name(int secs);
+#endif
+#if CONFIG_MUSE_ROTATE175
+static const char *rotate_mode_name(muse_rotate175_mode_t m);
+#endif
 
 static void on_sleep_choice(lv_event_t *e)
 {
@@ -2540,6 +3024,12 @@ static void build_sleep_page(lv_obj_t *tile)
     lv_obj_t *list;
     s_sleep = page(tile, "Display", true, &list);
     s_sleep_shown = -1;
+#if CONFIG_MUSE_BAMBU175
+    /* 1.16: the 175 display rows live here now, not flat on Settings
+     * home: Rotation mode (its own page), Clock style (the picker),
+     * Screen clock, Plugged clock; brightness/timeout below stay. */
+    display175_rows(list);
+#endif
     if (!muse_board->epaper) {
         s_bright_sl = slider(list, "Brightness", 10, 100, muse_settings_brightness(), &s_bright_val, on_bright);
         set_val(s_bright_val, "%d%%", muse_settings_brightness());
@@ -2587,6 +3077,21 @@ static const char *sleep_name(int secs)
 
 static void tick_sleep(void)
 {
+#if CONFIG_MUSE_BAMBU175
+    /* 1.16: keep the Display rows' values current after returning
+     * from the Rotation / Clock style sub-pages. */
+    if (s_clock_style_val) {
+        set_text(s_clock_style_val, clock_style_name(muse_ui_clock175_style()));
+    }
+    if (s_notify_val) {
+        set_text(s_notify_val, notify_time_name(muse_settings_notify_s()));
+    }
+#if CONFIG_MUSE_ROTATE175
+    if (s_rotate_mode_val) {
+        set_text(s_rotate_mode_val, rotate_mode_name(muse_rotate175_mode()));
+    }
+#endif
+#endif
     int cur = muse_settings_sleep_s();
     for (int i = 0; i < SLEEP_COUNT; i++) {
         set_text(s_sleep_checks[i], SLEEP_CHOICES[i] == cur ? LV_SYMBOL_OK : "");
@@ -2762,6 +3267,9 @@ static void pass_rebuild(bool changed)
     s_passp = NULL;
     build_pass_page(s_tile);
     show(s_passp);
+#if CONFIG_MUSE_BAMBU175
+    wheel_initial(s_passp);
+#endif
     drop(old);
 }
 
@@ -2877,6 +3385,11 @@ static void build_about_page(lv_obj_t *tile)
     s_about_fw = info_row(list, "FW");
     lv_obj_add_flag(lv_obj_get_parent(s_about_fw), LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(lv_obj_get_parent(s_about_fw), on_about_fw, LV_EVENT_CLICKED, NULL);
+#if CONFIG_MUSE_BAMBU175
+    /* 1.16: Wireless update moved here from Settings home, under FW. */
+    row(list, LV_SYMBOL_REFRESH, "Wireless update", &s_ota_val, on_ota175, NULL);
+    set_text(s_ota_val, muse_ota175_status());
+#endif
     s_about_id = info_row(list, "ID");
     s_about_reset = info_row(list, "Last reset");
     s_about_note = note(list, about_hint());
@@ -2886,7 +3399,14 @@ static void build_about_page(lv_obj_t *tile)
 static void tick_about(void)
 {
     set_text(s_about_model, muse_board->name);
-    set_text(s_about_fw, esp_app_get_description()->version);
+    set_text(s_about_fw, fw_version());
+#if CONFIG_MUSE_BAMBU175
+    /* 1.16: OTA progress writes here while About is on show (was
+     * tick_home when the row was flat on Settings home). */
+    if (s_ota_val) {
+        set_text(s_ota_val, muse_ota175_status());
+    }
+#endif
     muse_ble_status_t b;
     muse_ble_status(&b);
     set_text(s_about_id, b.name);
@@ -3141,7 +3661,7 @@ static void tick_dev(void)
     snprintf(buf, sizeof(buf), "%u KB", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
     set_text(s_dev_heap, buf);
     int64_t up = esp_timer_get_time() / 1000000;
-    snprintf(buf, sizeof(buf), "%d h %02d min", (int)(up / 3600), (int)(up / 60 % 60));
+    snprintf(buf, sizeof(buf), T("%d h %02d min"), (int)(up / 3600), (int)(up / 60 % 60));
     set_text(s_dev_up, buf);
     if (s_dev_restart_us && esp_timer_get_time() - s_dev_restart_us >= 3000000) {
         s_dev_restart_us = 0;
@@ -3278,7 +3798,7 @@ static void build_vib_page(lv_obj_t *tile)
     lv_obj_set_style_pad_row(h, 2, 0);
     mght_actuator_text(&s_vib_caps, buf, sizeof(buf));
     label(h, s_font_label, COLOR_TEXT, buf);
-    snprintf(buf, sizeof(buf), "Shortest pulse %u ms", (unsigned)s_vib_caps.min_on_ms);
+    snprintf(buf, sizeof(buf), T("Shortest pulse %u ms"), (unsigned)s_vib_caps.min_on_ms);
     label(h, s_font_value, COLOR_DIM, buf);
 
     note(list, "Pulses");
@@ -3290,7 +3810,7 @@ static void build_vib_page(lv_obj_t *tile)
             /* Shorter than the actuator renders: drawn dim, played lengthened. */
             lv_obj_set_style_text_color(row_label(s_vib_pulse[i]), lv_color_hex(COLOR_DIM), 0);
             lv_obj_set_style_max_width(v, s_list_w * 2 / 3, 0);
-            snprintf(buf, sizeof(buf), "lengthened to %u ms", (unsigned)mght_pulse_played_ms(&s_vib_caps, VIB_PULSES[i]));
+            snprintf(buf, sizeof(buf), T("lengthened to %u ms"), (unsigned)mght_pulse_played_ms(&s_vib_caps, VIB_PULSES[i]));
             set_text(v, buf);
         }
     }
@@ -3302,7 +3822,7 @@ static void build_vib_page(lv_obj_t *tile)
         uint32_t ms = mght_preset_ms(&s_vib_caps, (uint8_t)p);
         if (p == MGHT_PRESET_RING) {
             s_vib_ring_val = v;
-            snprintf(buf, sizeof(buf), "up to %u s", (unsigned)(ms / 1000));
+            snprintf(buf, sizeof(buf), T("up to %u s"), (unsigned)(ms / 1000));
         } else {
             snprintf(buf, sizeof(buf), "%u ms", (unsigned)ms);
         }
@@ -3345,7 +3865,7 @@ static void tick_vib(void)
         lv_obj_set_style_border_width(ring, ringing ? 2 : 0, 0);
     }
     char buf[24];
-    snprintf(buf, sizeof(buf), "up to %u s", (unsigned)(mght_preset_ms(&s_vib_caps, MGHT_PRESET_RING) / 1000));
+    snprintf(buf, sizeof(buf), T("up to %u s"), (unsigned)(mght_preset_ms(&s_vib_caps, MGHT_PRESET_RING) / 1000));
     set_text(s_vib_ring_val, ringing ? "tap to stop" : buf);
 }
 #else
@@ -3359,7 +3879,26 @@ static void forget_controls(lv_obj_t *p)
 {
     if (p == s_aboutp) {
         s_about_fw = s_about_note = NULL;
+        s_about_id = s_about_model = s_about_reset = NULL;
+#if CONFIG_MUSE_BAMBU175
+        s_ota_val = NULL;
+#endif
         s_fw_taps = 0;
+    } else if (p == s_wifi) {
+        s_wifi_sw = s_wifi_status = s_wifi_saved = NULL;
+        s_wifi_scan_btn = s_wifi_scan_lbl = s_wifi_list = NULL;
+        memset(s_saved_vals, 0, sizeof(s_saved_vals));
+    } else if (p == s_sleep) {
+        memset(s_sleep_checks, 0, sizeof(s_sleep_checks));
+        memset(s_sleep_rows, 0, sizeof(s_sleep_rows));
+        memset(s_chg_checks, 0, sizeof(s_chg_checks));
+        memset(s_chg_rows, 0, sizeof(s_chg_rows));
+#if CONFIG_MUSE_BAMBU175
+        s_clock_style_val = NULL;
+#endif
+#if CONFIG_MUSE_ROTATE175
+        s_rotate_mode_val = NULL;
+#endif
     } else if (p == s_dev) {
         s_dev_sw = s_dev_tests = NULL;
     } else if (p == s_passp) {
@@ -3370,8 +3909,10 @@ static void forget_controls(lv_obj_t *p)
 #if CONFIG_MUSE_BAMBU175
     } else if (p == s_clockp) {
         memset(s_clock_checks, 0, sizeof(s_clock_checks));
-        memset(s_clock_rows, 0, sizeof(s_clock_rows));
-        s_clock_list = NULL;
+    } else if (p == s_rotatep) {
+        memset(s_rotate_checks, 0, sizeof(s_rotate_checks));
+    } else if (p == s_printerp) {
+        s_printer_sw = s_printer_host_val = s_printer_token_val = NULL;
 #endif
     } else if (p == s_facep) {
         memset(s_face_rows, 0, sizeof(s_face_rows));
@@ -3782,7 +4323,7 @@ static void on_tests_img(lv_event_t *e)
     char why[96];
     if (!muse_link_image_ask(why, sizeof(why)) && s_tests_img_note) {
         char line[128];
-        snprintf(line, sizeof(line), "Can't ask: %s.", why);
+        snprintf(line, sizeof(line), T("Can't ask: %s."), T(why));
         set_text(s_tests_img_note, line);
     }
 }
@@ -3898,7 +4439,7 @@ static void on_about_fw(lv_event_t *e)
     }
     char buf[48];
     int left = DEV_TAPS - s_fw_taps;
-    snprintf(buf, sizeof(buf), "%d more tap%s for developer mode", left, left == 1 ? "" : "s");
+    snprintf(buf, sizeof(buf), T("%d more tap%s for developer mode"), left, left == 1 ? "" : "s");
     set_text(s_about_note, buf);
 }
 
@@ -3964,8 +4505,8 @@ static void on_sd(lv_event_t *e)
 #endif
 #if CONFIG_MUSE_ROTATE175
 /* v41: rotation switch + mode cycle (360 continuous / fixed 90 / fixed
- * 180). The switch also gates shake-to-dizzy; off springs back to 0. */
-static lv_obj_t *s_rotate_mode_val;
+ * 180). The switch also gates shake-to-dizzy; off springs back to 0.
+ * (s_rotate_mode_val is declared with the page pointers up top.) */
 static const char *rotate_mode_name(muse_rotate175_mode_t m)
 {
     return m == MUSE_ROTATE175_360 ? "360" : m == MUSE_ROTATE175_90 ? "90" : "180";
@@ -3974,6 +4515,10 @@ static void on_rotate_sw(lv_event_t *e)
 {
     muse_rotate175_set_enabled(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
+#if !CONFIG_MUSE_BAMBU175
+/* 1.16: with BAMBU175 the angle is picked on the Rotation page
+ * (on_rotate_mode_choice); the tap-to-cycle row only remains on the
+ * no-BAMBU fallback home. */
 static void on_rotate_mode_cycle(lv_event_t *e)
 {
     (void)e;
@@ -3982,6 +4527,7 @@ static void on_rotate_mode_cycle(lv_event_t *e)
     muse_rotate175_set_mode(next);
     set_text(s_rotate_mode_val, rotate_mode_name(next));
 }
+#endif
 #endif
 #if CONFIG_MUSE_BAMBU175
 static void on_printer_sw(lv_event_t *e)
@@ -3992,15 +4538,19 @@ static void on_clock_sw(lv_event_t *e)
 {
     muse_ui_clock175_set_enabled(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
-static lv_obj_t *s_clock_style_val;
 static const char *clock_style_name(int style)
 {
-    (void)style;   /* one original minimal face */
-    return "Minimal";
+    (void)style;
+    return "\xe7\xae\x80\xe7\xba\xa6";   /* 简约: the original minimal face */
 }
 static void on_clock_plug_sw(lv_event_t *e)
 {
     muse_ui_clock175_set_plugged_always(
+        lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+static void on_clock_dtbat_sw(lv_event_t *e)
+{
+    muse_ui_clock175_set_battery_double_tap(
         lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 /* v46 (ning): tapping Clock style opens a picker page listing the
@@ -4010,7 +4560,7 @@ static void tick_clock_style(void)
 {
     if (!s_clockp) return;
     int cur = muse_ui_clock175_style();
-    for (int i = 0; i < 1; i++)
+    for (int i = 0; i < 1; i++)  /* one face style in this tree */
         if (s_clock_checks[i])
             set_text(s_clock_checks[i], i == cur ? LV_SYMBOL_OK : "");
     if (s_clock_style_val)
@@ -4023,69 +4573,28 @@ static void on_clock_style_choice(lv_event_t *e)
     tick_clock_style();
     muse_ui_clock175_preview();
 }
-/* v48 (ning picked preview 1+2 for the picker too): magnetic snap
- * + elastic stretch, scoped to this page only -- the v25 no-
- * momentum/no-elastic list rule stands everywhere else. While
- * scrolling, the row nearest the list centre stretches a little
- * wider (rubber-band, +5% max, height gives back a third) and
- * relaxes as it leaves the centre; on release the list magnetically
- * seats to the nearest whole row instead of stopping between two
- * faces. Transform/scroll only, no layout change. */
-static void clock_picker_stretch(void)
-{
-    if (!s_clock_list) return;
-    int pitch = s_row_h + s_gap;
-    int view_h = lv_obj_get_height(s_clock_list);
-    int y = lv_obj_get_scroll_y(s_clock_list);
-    for (int i = 0; i < 1; i++) {
-        if (!s_clock_rows[i]) continue;
-        float centre = (float)(i * pitch + s_row_h / 2 - y);
-        float d = (centre - view_h / 2.0f) / (float)pitch;
-        float sx = 1.0f + 0.05f * expf(-d * d / 0.81f);
-        lv_obj_set_style_transform_pivot_x(s_clock_rows[i], lv_pct(50), 0);
-        lv_obj_set_style_transform_pivot_y(s_clock_rows[i], lv_pct(50), 0);
-        lv_obj_set_style_transform_scale_x(s_clock_rows[i],
-                                           (int32_t)lroundf(sx * 256.0f), 0);
-        lv_obj_set_style_transform_scale_y(
-            s_clock_rows[i],
-            (int32_t)lroundf((1.0f - 0.33f * (sx - 1.0f)) * 256.0f), 0);
-    }
-}
-static void on_clock_picker_scroll(lv_event_t *e)
-{
-    (void)e;
-    clock_picker_stretch();
-}
-static void on_clock_picker_scroll_end(lv_event_t *e)
-{
-    (void)e;
-    if (!s_clock_list) return;
-    int pitch = s_row_h + s_gap;
-    int y = lv_obj_get_scroll_y(s_clock_list);
-    int max_y = y + lv_obj_get_scroll_bottom(s_clock_list);
-    int target = (int)lroundf((float)y / (float)pitch) * pitch;
-    if (target < 0) target = 0;
-    if (target > max_y) target = max_y;
-    if (abs(target - y) > 2)
-        lv_obj_scroll_to_y(s_clock_list, target, LV_ANIM_ON);
-    clock_picker_stretch();
-}
+/* v48's magnetic snap + elastic stretch for this picker is
+ * superseded by the 1.16 wheel in page() (centre band, scale/fade,
+ * snap on release), which now covers this page like every list. */
 static void build_clock_style_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
     s_clockp = page(tile, "Clock style", true, &list);
-    s_clock_list = list;
-    for (int i = 0; i < 1; i++) {
-        s_clock_rows[i] = row(list, NULL, clock_style_name(i), &s_clock_checks[i],
-                              on_clock_style_choice, (void *)(intptr_t)i);
+    for (int i = 0; i < 1; i++) {  /* one face style in this tree */
+        row(list, NULL, clock_style_name(i), &s_clock_checks[i],
+            on_clock_style_choice, (void *)(intptr_t)i);
         lv_obj_set_style_text_color(s_clock_checks[i], lv_color_hex(COLOR_ACCENT), 0);
     }
-    lv_obj_add_event_cb(list, on_clock_picker_scroll, LV_EVENT_SCROLL, NULL);
-    lv_obj_add_event_cb(list, on_clock_picker_scroll_end, LV_EVENT_SCROLL_END, NULL);
     tick_clock_style();
-    clock_picker_stretch();
 }
-static const page_t CLOCKSTYLE = { &s_clockp, build_clock_style_page, NULL };
+/* 1.16: opened from Display, so back returns there, not home. */
+static const page_t CLOCKSTYLE = { &s_clockp, build_clock_style_page, &SLEEP };
+static void on_ota175(lv_event_t *e)
+{
+    (void)e;
+    muse_ota175_start();
+    if (s_ota_val) set_text(s_ota_val, muse_ota175_status());
+}
 static void on_printer_host_done(const char *text) { muse_bambu175_set_host(text); }
 static void on_printer_token_done(const char *text) { muse_bambu175_set_token(text); }
 static void on_printer_host(lv_event_t *e)
@@ -4093,12 +4602,117 @@ static void on_printer_host(lv_event_t *e)
     (void)e;
     char host[64];
     muse_bambu175_host(host, sizeof(host));
-    open_text("Printer HA", host, false, 63, "host:port of Home Assistant", on_printer_host_done, s_home);
+    open_text("Printer HA", host, false, 63, "host:port of Home Assistant", on_printer_host_done, s_printerp);
 }
 static void on_printer_token(lv_event_t *e)
 {
     (void)e;
-    open_text("Printer token", "", true, 255, "HA long-lived token; empty keeps current", on_printer_token_done, s_home);
+    open_text("Printer token", "", true, 255, "HA long-lived token; empty keeps current", on_printer_token_done, s_printerp);
+}
+#if CONFIG_MUSE_ROTATE175
+/* 1.16: Display > Rotation mode. Auto rotation switch plus the fixed
+ * angle choice (360 continuous / 90 / 180), same setters the old flat
+ * home rows used (on_rotate_sw / muse_rotate175_set_mode). */
+static void tick_rotate175(void)
+{
+    int cur = muse_rotate175_mode();
+    for (int i = 0; i < 3; i++) {
+        if (s_rotate_checks[i]) {
+            set_text(s_rotate_checks[i], i == cur ? LV_SYMBOL_OK : "");
+        }
+    }
+    if (s_rotate_mode_val) {
+        set_text(s_rotate_mode_val, rotate_mode_name((muse_rotate175_mode_t)cur));
+    }
+}
+
+static void on_rotate_mode_choice(lv_event_t *e)
+{
+    muse_rotate175_set_mode((muse_rotate175_mode_t)(intptr_t)lv_event_get_user_data(e));
+    tick_rotate175();
+}
+
+static void build_rotate175_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_rotatep = page(tile, "Rotation mode", true, &list);
+    switch_row_icon(list, LV_SYMBOL_LOOP, "Auto rotation", muse_rotate175_enabled(), on_rotate_sw);
+    note(list, "Fixed rotation angle");
+    for (int i = 0; i < 3; i++) {
+        row(list, NULL, rotate_mode_name((muse_rotate175_mode_t)i), &s_rotate_checks[i],
+            on_rotate_mode_choice, (void *)(intptr_t)i);
+        lv_obj_set_style_text_color(s_rotate_checks[i], lv_color_hex(COLOR_ACCENT), 0);
+    }
+    tick_rotate175();
+}
+static const page_t ROTATE175 = { &s_rotatep, build_rotate175_page, &SLEEP };
+#endif
+
+/* 1.16: Settings > 3D printer options. The enable switch, the HA
+ * address and the token, each with its small-print note; the token
+ * row shows only Set / Not set, never the token itself. */
+static void tick_printer175(void)
+{
+    if (s_printer_sw) {
+        lv_obj_set_state(s_printer_sw, LV_STATE_CHECKED, muse_bambu175_enabled());
+    }
+    if (s_printer_host_val) {
+        char host[64];
+        muse_bambu175_host(host, sizeof(host));
+        set_text(s_printer_host_val, host[0] ? host : "Not set");
+    }
+    if (s_printer_token_val) {
+        set_text(s_printer_token_val, muse_bambu175_has_token() ? "Set" : "Not set");
+    }
+}
+
+static void build_printer175_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_printerp = page(tile, "3D printer options", true, &list);
+    s_printer_sw = switch_row_icon(list, LV_SYMBOL_FILE, "Printer page",
+                                   muse_bambu175_enabled(), on_printer_sw);
+    row(list, LV_SYMBOL_LIST, "Printer HA", &s_printer_host_val, on_printer_host, NULL);
+    note(list, "Where printer status comes from; needed when setting up the printer.");
+    row(list, LV_SYMBOL_LIST, "Printer token", &s_printer_token_val, on_printer_token, NULL);
+    note(list, "Token for reading printer status; needed when setting up the printer.");
+    tick_printer175();
+}
+static const page_t PRINTER175 = { &s_printerp, build_printer175_page, NULL };
+
+/* Push card time on screen (ning): one row, tap cycles
+ * 30 s -> 1 min -> 2 min; the card chirps for the same span.
+ * Values go through the menu table like the timeout choices. */
+static const char *notify_time_name(int secs)
+{
+    return secs >= 120 ? "2 minutes" : secs >= 60 ? "1 minute" : "30 seconds";
+}
+static void on_notify_time_cycle(lv_event_t *e)
+{
+    (void)e;
+    int cur = muse_settings_notify_s();
+    int next = cur >= 120 ? 30 : cur >= 60 ? 120 : 60;
+    muse_settings_set_notify_s(next);
+    if (s_notify_val) {
+        set_text(s_notify_val, notify_time_name(next));
+    }
+}
+
+/* 1.16: the Display page's 175 rows (see build_sleep_page). */
+static void display175_rows(lv_obj_t *list)
+{
+#if CONFIG_MUSE_ROTATE175
+    row(list, LV_SYMBOL_LOOP, "Rotation mode", &s_rotate_mode_val, on_nav, (void *)&ROTATE175);
+    set_text(s_rotate_mode_val, rotate_mode_name(muse_rotate175_mode()));
+#endif
+    row(list, LV_SYMBOL_REFRESH, "Clock style", &s_clock_style_val, on_nav, (void *)&CLOCKSTYLE);
+    set_text(s_clock_style_val, clock_style_name(muse_ui_clock175_style()));
+    switch_row_icon(list, LV_SYMBOL_EYE_CLOSE, "Screen clock", muse_ui_clock175_enabled(), on_clock_sw);
+    switch_row_icon(list, LV_SYMBOL_CHARGE, "Plugged clock", muse_ui_clock175_plugged_always(), on_clock_plug_sw);
+    switch_row_icon(list, LV_SYMBOL_EYE_OPEN, "Battery double-tap", muse_ui_clock175_battery_double_tap(), on_clock_dtbat_sw);
+    note(list, "Double-tap wakes the dark screen. On battery this keeps touch scanning while dark, so standby is much shorter.");
+    row(list, LV_SYMBOL_BELL, "Notification time", &s_notify_val, on_notify_time_cycle, NULL);
+    set_text(s_notify_val, notify_time_name(muse_settings_notify_s()));
 }
 #endif
 
@@ -4167,20 +4781,18 @@ static void build_home(lv_obj_t *tile)
 #if CONFIG_MUSE_SD175
     row(list, LV_SYMBOL_SD_CARD, "SD card", NULL, on_sd, NULL);
 #endif
-#if CONFIG_MUSE_ROTATE175
-    switch_row(list, "Auto rotation", muse_rotate175_enabled(), on_rotate_sw);
+#if CONFIG_MUSE_ROTATE175 && !CONFIG_MUSE_BAMBU175
+    /* Rotation without the 175 display page (not a shipping combo):
+     * keep the old flat rows rather than lose the setting. */
+    switch_row_icon(list, LV_SYMBOL_LOOP, "Auto rotation", muse_rotate175_enabled(), on_rotate_sw);
     lv_obj_set_ext_click_area(
         row(list, LV_SYMBOL_REFRESH, "Rotation mode", &s_rotate_mode_val, on_rotate_mode_cycle, NULL), 14);
     set_text(s_rotate_mode_val, rotate_mode_name(muse_rotate175_mode()));
 #endif
 #if CONFIG_MUSE_BAMBU175
-    switch_row(list, "Screen clock", muse_ui_clock175_enabled(), on_clock_sw);
-    switch_row(list, "Plugged clock", muse_ui_clock175_plugged_always(), on_clock_plug_sw);
-    row(list, LV_SYMBOL_REFRESH, "Clock style", &s_clock_style_val, on_nav, (void *)&CLOCKSTYLE);
-    set_text(s_clock_style_val, clock_style_name(muse_ui_clock175_style()));
-    switch_row(list, "Printer page", muse_bambu175_enabled(), on_printer_sw);
-    row(list, LV_SYMBOL_LIST, "Printer HA", NULL, on_printer_host, NULL);
-    row(list, LV_SYMBOL_LIST, "Printer token", NULL, on_printer_token, NULL);
+    /* 1.16: home keeps one printer entry; rotation/clock rows are on
+     * Display and Wireless update is on About. */
+    row(list, LV_SYMBOL_FILE, "3D printer options", NULL, on_nav, (void *)&PRINTER175);
 #endif
     icon_row(list, MUSE_ICON_INFO, "About", &s_home_about, on_nav, (void *)&ABOUT);
     if (muse_board->power_off) {
@@ -4205,6 +4817,7 @@ static void tick_home(void)
     set_text(s_home_avatar, muse_avatar_source() == MUSE_AVATAR_PERSONAL ? "My Muse" : "Built-in");
 #endif
     sync_dev_row();
+    /* 1.16: OTA status moved with its row to About (tick_about). */
     muse_wifi_status_t w;
     muse_wifi_status(&w);
     static const char *const WIFI_VALUES[] = { "Off", "Not set", "Joining", "", "Failed", "Not nearby" };
@@ -4295,14 +4908,14 @@ static void tick_home(void)
         muse_call_phase_t call = muse_call_phase(&call_s);
         if (call == MUSE_CALL_LIVE) {
             char t[32];
-            snprintf(t, sizeof(t), "End %d:%02d", call_s / 60, call_s % 60);
+            snprintf(t, sizeof(t), T("End %d:%02d"), call_s / 60, call_s % 60);
             set_text(s_home_call, t);
         } else {
             set_text(s_home_call, call != MUSE_CALL_NONE ? "End" : muse_call_available() ? "Start" : "No phone");
         }
     }
 #endif
-    set_text(s_home_about, esp_app_get_description()->version);
+    set_text(s_home_about, fw_version());
     if (s_home_wifi && w.state == MUSE_WIFI_CONNECTED) {
         set_text(s_about, w.ip);
     } else {
@@ -4321,6 +4934,9 @@ void muse_settings_ui_build(lv_obj_t *tile)
     s_tile = tile;
     build_home(tile);
     show(s_home);
+#if CONFIG_MUSE_BAMBU175
+    wheel_initial(s_home);
+#endif
 #if CONFIG_MUSE_BAMBU175
     lv_timer_create(nav_drag_tick, LV_DEF_REFR_PERIOD, NULL);   /* v49 drag-back; 1.01: sample per touch read */
 #endif
@@ -4444,6 +5060,12 @@ void muse_settings_ui_tick(bool visible)
 #if CONFIG_MUSE_BAMBU175
     } else if (s_current == s_clockp) {
         tick_clock_style();
+    } else if (s_current == s_printerp) {
+        tick_printer175();
+#if CONFIG_MUSE_ROTATE175
+    } else if (s_current == s_rotatep) {
+        tick_rotate175();
+#endif
 #endif
     } else if (s_current == s_battery) {
         tick_battery();
@@ -4471,6 +5093,15 @@ void muse_settings_ui_tick(bool visible)
         tick_weatherxm();
     }
 #endif
+#if CONFIG_MUSE_BAMBU175
+    /* 1.16 wheel: rows added/hidden by the tick above (Wi-Fi scan
+     * results, Watch face/Developer visibility) get their centre
+     * scale/fade without waiting for a scroll. Style writes are
+     * guarded by change, so a steady page does not redraw. */
+    if (s_current && s_current != s_text) {
+        wheel_apply(wheel_list_of(s_current));
+    }
+#endif
 }
 
 void muse_settings_ui_open(const char *name)
@@ -4482,6 +5113,9 @@ void muse_settings_ui_open(const char *name)
         { "sound", &SOUND }, { "display", &SLEEP }, { "talk", &TALK }, { "battery", &BATTERY },
         { "bluetooth", &BLE }, { "wifi", &WIFI }, { "muse", &HATCH }, { "about", &ABOUT }, { "developer", &DEV },
         { "passcode", &PASS }, { "watchface", &FACE },
+#if CONFIG_MUSE_BAMBU175
+        { "printer", &PRINTER175 },
+#endif
 #if CONFIG_MUSE_UI_THEME
         { "appearance", &APPEARANCE },
 #endif
@@ -4498,6 +5132,22 @@ void muse_settings_ui_open(const char *name)
             return;
         }
     }
+#if CONFIG_MUSE_BAMBU175
+    /* Display > Rotation mode / Clock style, their parent built so
+     * back goes up the way it would. */
+    if (!strcmp(name, "clockstyle")) {
+        open_page(&SLEEP);
+        open_page(&CLOCKSTYLE);
+        return;
+    }
+#if CONFIG_MUSE_ROTATE175
+    if (!strcmp(name, "rotation")) {
+        open_page(&SLEEP);
+        open_page(&ROTATE175);
+        return;
+    }
+#endif
+#endif
     if (!strcmp(name, "passcode_lock") && muse_passcode_supported() && muse_passcode_on()) {
         open_page(&PASS);
         open_page(&PASS_LOCK);   /* back goes to Passcode */
@@ -4518,7 +5168,11 @@ void muse_settings_ui_open(const char *name)
 
 void muse_settings_ui_go_home(void)
 {
-    if (s_current == s_text) {
+    /* 1.20: s_text guard -- both NULL before the first build must
+     * not read as "the text page is current" (close_text would
+     * dereference a NULL textarea). The overlay-close path calls
+     * this on every close now. */
+    if (s_text && s_current == s_text) {
         close_text();
     }
     if (s_home && s_current != s_home) {
@@ -4652,6 +5306,9 @@ const char *muse_settings_ui_page_name(void)
         { s_text, "text" }, { s_talk, "talk" }, { s_aboutp, "about" }, { s_dev, "developer" },
         { s_tests, "tests" }, { s_vib, "vibration" }, { s_passp, "passcode" }, { s_pass_lockp, "passcode_lock" },
         { s_facep, "watchface" }, { s_proxy, "proxy" },
+#if CONFIG_MUSE_BAMBU175
+        { s_clockp, "clockstyle" }, { s_rotatep, "rotation" }, { s_printerp, "printer" },
+#endif
 #if CONFIG_MUSE_UI_THEME
         { s_appearance, "appearance" },
 #endif

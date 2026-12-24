@@ -1175,6 +1175,11 @@ static bool update_power(void)
      * deep sleep. While the clock shows, LVGL must keep running; once
      * it expires/hides, the pause below resumes on its own. */
     pause = pause && !muse_ui_clock175_showing();
+    /* 1.19: battery double-tap opt-in (default off): keep touch
+     * scanning and LVGL up while true-dark so the cover can see the
+     * double tap. Panel stays asleep; CPU/LVGL/touch stay up, so
+     * standby is much shorter -- the Settings note says so. */
+    pause = pause && !muse_ui_clock175_battery_double_tap();
 #endif
 #if CONFIG_MUSE_MIRROR
     /* The viewer needs LVGL timers even while the physical screen is dark. */
