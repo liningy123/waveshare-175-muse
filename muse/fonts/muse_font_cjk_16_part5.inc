@@ -1163,5 +1163,5 @@ lv_font_t muse_font_cjk_16 = {
 
 
 
-#endif /*#if MUSE_FONT_CJK_16*/
+/* split-file: original '#endif' for MUSE_FONT_CJK_16 guard removed, see part1 */
 
