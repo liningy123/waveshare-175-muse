@@ -154,7 +154,7 @@ void muse_ui_notify_hide(void);
 bool muse_ui_clock175_enabled(void);
 void muse_ui_clock175_set_enabled(bool on);
 bool muse_ui_clock175_showing(void);
-int muse_ui_clock175_style(void);   /* always 0: the minimal face */
+int muse_ui_clock175_style(void);   /* 0 minimal, 2 dot-matrix */
 void muse_ui_clock175_set_style(int style);
 bool muse_ui_clock175_plugged_always(void);
 void muse_ui_clock175_set_plugged_always(bool on);

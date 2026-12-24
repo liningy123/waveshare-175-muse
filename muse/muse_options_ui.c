@@ -162,7 +162,8 @@ void muse_options_ui_tick(bool available)
         s_seen_revision = s_view->revision;
         lv_obj_clean(s_panel);
         if (have) {
-            lv_obj_t *question = label(s_panel, s_view->question[0] ? s_view->question : "Choose an option");
+            lv_obj_t *question = label(s_panel, s_view->question[0] ? s_view->question
+                                                                    : muse_lang_message("Choose an option"));
             lv_obj_set_style_text_line_space(question, 4, 0);
             for (int i = 0; i < s_view->count; ++i) {
                 lv_obj_t *button = lv_button_create(s_panel);
@@ -174,11 +175,14 @@ void muse_options_ui_tick(bool available)
                 lv_obj_add_event_cb(button, select_option, LV_EVENT_ALL, (void *)(intptr_t)i);
                 if (s_view->status != MUSE_OPTIONS_READY) lv_obj_add_state(button, LV_STATE_DISABLED);
             }
-            const char *status = s_view->detail;
+            /* The detail is firmware-generated English; the screen
+             * reads it in its own language (muse_lang.c ZH table). */
+            const char *status = muse_lang_message(s_view->detail);
             if (!status[0]) {
-                status = s_view->status == MUSE_OPTIONS_SELECTED ? "Answer selected"
-                         : s_view->status == MUSE_OPTIONS_QUEUED || s_view->status == MUSE_OPTIONS_SENDING ? "Sending answer..."
-                         : s_view->status == MUSE_OPTIONS_READY ? "" : "Continue in the Muse app";
+                status = muse_lang_message(
+                    s_view->status == MUSE_OPTIONS_SELECTED ? "Answer selected"
+                    : s_view->status == MUSE_OPTIONS_QUEUED || s_view->status == MUSE_OPTIONS_SENDING ? "Sending answer..."
+                    : s_view->status == MUSE_OPTIONS_READY ? "" : "Continue in the Muse app");
             }
             if (status[0]) label(s_panel, status);
             lv_obj_scroll_to_y(s_panel, 0, LV_ANIM_OFF);

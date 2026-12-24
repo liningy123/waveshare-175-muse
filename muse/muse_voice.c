@@ -44,6 +44,7 @@
 #endif
 #include "muse_settings.h"
 #include "muse_motion.h"
+#include "muse_lang.h"
 #include "muse_state.h"
 #include "muse_wakeword_glue.h"
 #include "muse_wifi.h"
@@ -1134,7 +1135,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         if (!heard && ok && tick) {
 #if CONFIG_MUSE_PHOTO_NOTES
             if ((photo = muse_photo_note_label())) {
-                muse_state_set_caption("%s • %.1fs", photo, (double)n / MUSE_AUDIO_RATE);
+                muse_state_set_caption("%s • %.1fs", muse_lang_message(photo), (double)n / MUSE_AUDIO_RATE);
             } else
 #endif
             /* The format is the caption's own text, for its translation (muse_lang.c). */

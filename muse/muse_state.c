@@ -236,6 +236,32 @@ void muse_state_set_presence(muse_presence_t presence, const char *text)
     }
     muse_text_strip_system(label);   /* 1.20 red line */
     muse_text_to_label(label, sizeof(label));   /* the state label's font: no emoji, stand-ins for curly quotes */
+#if CONFIG_MUSE_BAMBU175
+    /* The server's activity_text is English work status; this board's state
+     * label never shows it as English. Known phrases keep their
+     * detail through the ZH table; any other all-English text falls
+     * back to the presence word. Text already carrying CJK (the
+     * server speaking Chinese) is shown as it is. */
+    if (label[0]) {
+        const char *zh = muse_lang_message(label);
+        if (zh != label) {
+            strlcpy(label, zh, sizeof(label));
+        } else {
+            bool ascii_letter = false, non_ascii = false;
+            for (const unsigned char *q = (const unsigned char *)label; *q; q++) {
+                if ((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z')) ascii_letter = true;
+                if (*q >= 0x80) non_ascii = true;
+            }
+            if (ascii_letter && !non_ascii) {
+                strlcpy(label,
+                        presence == MUSE_PRESENCE_APPROVAL ? "需要批准"
+                        : presence == MUSE_PRESENCE_NO_CREDITS ? "额度用完"
+                        : "工作中",
+                        sizeof(label));
+            }
+        }
+    }
+#endif
 
     portENTER_CRITICAL(&s_lock);
     s_presence_at_us = esp_timer_get_time();

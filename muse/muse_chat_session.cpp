@@ -3180,7 +3180,7 @@ static void turn_detach(void)
     }
     ESP_LOGI(TAG, "no reply after %d s: telling the user, and waiting in the background", (int)(DETACH_US / 1000000));
     char notice[128];
-    strlcpy(notice, "Muse is working on it. I'll tell you when it's done.", sizeof(notice));
+    strlcpy(notice, "正在处理，做好了告诉你。", sizeof(notice));   /* spoken + captioned: Chinese, never English work status */
     int i = s_turn.nmsgs++;
     s_turn.msgs[i] = msg_t{};
     strlcpy(s_turn.msgs[i].id, "local-notice", sizeof(s_turn.msgs[i].id));

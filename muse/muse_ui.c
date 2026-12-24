@@ -4754,13 +4754,18 @@ static bool passcode_busy(void)
  * No weather yet: the weather line stays empty, never invented.
  */
 static lv_obj_t *s_clock;
-/* Original minimal watch face (muse_watch175_face.c), written for
- * this open-source release. One style, no third-party code or
- * artwork: time, date, a weather text line (Open-Meteo data, see
- * below) and battery, drawn with LVGL primitives only. The
- * watch175 data partition is kept in the partition table for
- * layout compatibility with existing devices but is not read. */
-#define CLOCK_STYLES 1
+/* Original watch faces (muse_watch175_face.c), written for this
+ * open-source release: style 0 minimal (time, date, a weather text
+ * line from Open-Meteo data, see below, and battery) and style 2
+ * dot-matrix (dot digits, star field, English battery/weather arc
+ * text; style inspired by PopkaStudio, MIT, original implementation,
+ * no code or assets copied). Style numbering matches the author's
+ * private build; its style 1 face is not in this tree and maps to
+ * the minimal face. Drawn with LVGL primitives only, holding
+ * nothing between draws. The watch175 data partition is kept in
+ * the partition table for layout compatibility with existing
+ * devices but is not read. */
+#define CLOCK_STYLES 3   /* 0 minimal + 2 dot-matrix (1 maps to 0) */
 static int s_clock_wx_code = -1;
 static int s_clock_wx_temp, s_clock_wx_low, s_clock_wx_high, s_clock_wx_hum;
 static bool s_clock_wx_valid;
@@ -4776,7 +4781,7 @@ static bool s_clock_battery_dtap;   /* 1.19: default off (power) */
 static int64_t s_clock_sleep_since_us, s_clock_unplugged_since_us;
 static bool s_clock_expired;
 static int64_t s_clock_preview_until_us;
-static int s_clock_style;   /* always 0 = the minimal face */
+static int s_clock_style;   /* 0 = minimal, 2 = dot-matrix */
 static char s_clock_wx_text[48];
 static SemaphoreHandle_t s_clock_wx_mux;
 static int64_t s_clock_last_key = -1;
@@ -4810,10 +4815,12 @@ bool muse_ui_clock175_enabled(void)
             if (nvs_get_u8(h, "on", &v) == ESP_OK) s_clock_enabled = v != 0;
             if (nvs_get_u8(h, "plug", &v) == ESP_OK) s_clock_plugged_always = v != 0;
             if (nvs_get_u8(h, "dtbat", &v) == ESP_OK) s_clock_battery_dtap = v != 0;
-            /* One face style in this tree; older stored style
-             * values (style3/style2/style) all migrate to it. */
+            /* This tree carries styles 0 (minimal) and 2
+             * (dot-matrix); a stored style3 of 1 (the private
+             * build's third face) and older style2/style values
+             * migrate to the minimal face. */
             if (nvs_get_u8(h, "style3", &v) == ESP_OK && v < CLOCK_STYLES) {
-                s_clock_style = v;
+                s_clock_style = v == 2 ? 2 : 0;
             } else if (nvs_get_u8(h, "style2", &v) == ESP_OK && v < 5) {
                 static const int8_t MIG[5] = {0, 0, 0, 0, 0};
                 s_clock_style = MIG[v];
@@ -4888,7 +4895,7 @@ int muse_ui_clock175_style(void)
 void muse_ui_clock175_set_style(int style)
 {
     (void)muse_ui_clock175_enabled();
-    s_clock_style = (style >= 0 && style < CLOCK_STYLES) ? style : 0;
+    s_clock_style = style == 2 ? 2 : 0;   /* 1 is not in this tree */
     nvs_handle_t h;
     if (nvs_open("clock175", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_u8(h, "style3", (uint8_t)s_clock_style);
@@ -4897,7 +4904,7 @@ void muse_ui_clock175_set_style(int style)
     }
     s_clock_last_key = -1;
     if (s_clock) lv_obj_invalidate(s_clock);
-    static const char *const NAMES[CLOCK_STYLES] = { "minimal" };
+    static const char *const NAMES[CLOCK_STYLES] = { "minimal", "minimal", "dot" };
     ESP_LOGI(TAG, "clock175: style %s", NAMES[s_clock_style]);
 }
 
@@ -5061,7 +5068,7 @@ static void clock175_tick(void)
                   (int64_t)(time_ok ? 1 : 0) << 55 |
                   (int64_t)tm.tm_yday << 40 | (int64_t)tm.tm_hour << 32 |
                   (int64_t)tm.tm_min << 24 |
-                  (int64_t)0 << 16 |
+                  (int64_t)((s_clock_wx_temp + 64) & 0xff) << 16 |
                   (int64_t)(s_clock_wx_valid ? (s_clock_wx_code + 1) : 0) << 8 |
                   (pw.battery_pct & 0xff);
     if (key == s_clock_last_key) return;
@@ -6660,9 +6667,9 @@ static void volume_watch(void)
     if (muse_board->audio_init) {
         int v = muse_settings_speaker_on() ? muse_settings_volume() : 0;
         if (v) {
-            muse_state_set_caption("%s: %d%%", by, v);
+            muse_state_set_caption("%s: %d%%", muse_lang_message(by), v);
         } else {
-            muse_state_set_caption("%s: muted", by);
+            muse_state_set_caption("%s: muted", muse_lang_message(by));
         }
         ESP_LOGI(TAG, "volume %d%% (%s): on the caption line", v, by);
     }

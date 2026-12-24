@@ -1,7 +1,9 @@
 # Waveshare 1.75" Round AMOLED — Muse Firmware
 
-**Version 1.21** — hardware-verified on the author's device.
-Supersedes v1.08.
+**Version 1.24** — based on the hardware-verified v1.21; the
+1.22–1.24 changes below are compile-verified (see "Building"),
+not yet hardware-verified in this cleaned tree.
+Supersedes v1.21.
 
 Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.75** (base TF-card
 version, 16 MB flash, 8 MB PSRAM, 466×466 CO5300 AMOLED, QMI8658 IMU),
@@ -13,9 +15,37 @@ dual-slot wireless (OTA) updates, and an optional Bambu Lab printer
 status page via Home Assistant.
 
 > 基于 Muse gadget SDK 的微雪 ESP32-S3-Touch-AMOLED-1.75 圆屏固件
-> （v1.21，真机验证）：实时语音通话、按键语音、唤醒词、本地中文 TTS、
+> （v1.24，基于 v1.21 真机验证版；1.22–1.24 改动为编译验证）：
+> 实时语音通话、按键语音、唤醒词、本地中文 TTS、
 > 推送卡片、360° 重力旋转、息屏表盘、设置界面、双槽无线升级，
 > 以及经 Home Assistant 的拓竹打印机状态页。
+
+## Highlights (since v1.21)
+
+- **Dot-matrix watch face (style 2)** — Settings > Display > Clock
+  style now offers 简约 (minimal, style 0) and 点阵 (dot-matrix,
+  style 2): 5×7 dot digits with a red colon, a fixed-seed star
+  field, and English battery/weather arc text along the bottom rim
+  (Montserrat 20, radius 186). Picking a style previews it
+  full-screen for 3 s. The dot-matrix / arc-text style is inspired
+  by PopkaStudio's MIT-licensed watchface work (inspired by
+  PopkaStudio, MIT); the implementation in
+  `muse/muse_watch175_face.c` is original and copies no code or
+  assets. It allocates and keeps nothing between draws, so leaving
+  the face releases everything.
+- **English work-status text never shown or read aloud (1.22)** —
+  the state label translates known server activity phrases and
+  falls back to a Chinese presence word for any other all-English
+  text; firmware-generated captions, choice-card status lines and
+  volume/photo captions go through the `muse_lang.c` Chinese table,
+  and the long-turn notice is Chinese. English arc text on the
+  dot-matrix face stays English by design.
+- **Rotation tearing fix (1.24)** — in `muse/boards/muse_lcd_bands.c`,
+  rotating presents never take gear 1, the fit margin is 2.5 ms
+  (was 0.3 ms), a gear 4 whole-frame rate exists so an over-budget
+  turn slows instead of tearing, and the moving flat cap is wider
+  (fewer edge blends on big digits); settled frames stay exact and
+  bilinear, so sharpness is unchanged.
 
 ## Highlights (since v1.08)
 
@@ -45,7 +75,8 @@ status page via Home Assistant.
   the original minimal watch face below with a weather text line
   (Open-Meteo, no key) alongside time, date and battery.
 - **Cleaner speech/display text** — system/English work-status text
-  is stripped before anything is shown or read aloud.
+  is stripped before anything is shown or read aloud (completed in
+  1.22, see above).
 - Carried over from v1.08: TE present scheduler (never aborts
   mid-frame, no half-screen tearing) with render-once rotation,
   centred Wi-Fi / Hey Muse mic / battery group with Boot/power/
@@ -54,17 +85,19 @@ status page via Home Assistant.
   spoken alert together on tap, two-stage sleep timeout, and
   **Noto Sans SC** CJK captions (SIL OFL 1.1), the default in
   `sdkconfig.muse-waveshare-s3-175`.
-- Original minimal watch face (`muse/muse_watch175_face.c`), written
-  for this open-source release; no third-party watch-face code or
-  artwork. The `watch175` data partition remains in the table only
-  for layout compatibility with existing devices and is not read.
+- Original watch faces (`muse/muse_watch175_face.c`): the minimal
+  face written for this open-source release, plus the dot-matrix
+  face above; no third-party watch-face code or artwork. The
+  `watch175` data partition remains in the table only for layout
+  compatibility with existing devices and is not read.
 - Optional Bambu Lab printer page (Home Assistant), off by default
   in Settings, polling only while shown.
 
-Note: compared with the author's private 1.21 build, this source tree
-substitutes the original watch face above, defaults CJK captions to
-Noto Sans SC, and uses a placeholder Home Assistant host. Everything
-else is the 1.21 code.
+Note: compared with the author's private 1.24 build, this source tree
+carries only the two original watch faces above (the private build's
+other faces are not included; a stored style 1 migrates to the
+minimal face), defaults CJK captions to Noto Sans SC, and uses a
+placeholder Home Assistant host. Everything else is the 1.24 code.
 
 ## Layout
 
@@ -74,6 +107,7 @@ muse/            UI, voice, rotation, printer page, OTA, fonts
 muse_wakeword/   "Hey Muse" wake-word runner
 avatar/          avatar animation assets (generated C)
 partitions_muse_175.csv   dual-slot OTA table
+version.txt               firmware version (1.24.0)
 sdkconfig.muse-waveshare-s3-175   generic config overlay
 licenses/        LingTTS community license + notices
 docs/            SD-card config example
@@ -123,8 +157,10 @@ tap Settings > About > Wireless update.
   licence from its vendor. This repository as a whole is therefore
   "Apache-2.0 main source + LingTTS community-license precompiled
   component", not fully open source.
-- No third-party watch-face artwork is included; the watch face in
-  this tree is original.
+- No third-party watch-face artwork is included; both watch faces
+  in this tree are original. The dot-matrix face's style is
+  inspired by PopkaStudio's MIT-licensed watchface work (inspired
+  by PopkaStudio, MIT) — attribution only, no code or assets copied.
 
 ## 授权说明（中文）
 
@@ -134,9 +170,14 @@ tap Settings > About > Wireless update.
   `muse/fonts/LICENSE-noto-cjk.txt`。其余字体（Montserrat / Unifont /
   Twemoji 子集）按各自许可，文本同在 `muse/fonts/LICENSE-*.txt`。
   仓库不含任何商业/专有字体（如 MiSans），也不含字体源文件（TTF/OTF）。
-- **表盘**：本仓库的息屏表盘（`muse/muse_watch175_face.c`）为本项目
-  原创的极简表盘，不含任何第三方表盘代码或美术素材；作者私人版本中
-  使用的第三方表盘未随本仓库发布，也不在此授权范围内。
+- **表盘**：本仓库的息屏表盘（`muse/muse_watch175_face.c`）含两款
+  本项目原创表盘——简约（style 0）与点阵（style 2，5×7 点阵数字、
+  星空、底部弧形英文电量/天气文字，设置 → 显示 → 表盘模式切换，
+  选中全屏预览 3 秒）。点阵/弧形文字的风格 inspired by
+  PopkaStudio（MIT 授权的表盘作品），此处仅作署名致谢：实现为
+  原创，未复制其任何代码或素材。本仓库不含任何第三方表盘代码或
+  美术素材；作者私人版本中使用的其他表盘未随本仓库发布，也不在
+  此授权范围内。
 - **主源码**：Apache License 2.0（见 `LICENSE`），基于
   facebookincubator/muse-gadget-sdk，原版权声明保留。
 - **LingTTS**：核心为预编译组件，**非开源**，按 LingTTS Community

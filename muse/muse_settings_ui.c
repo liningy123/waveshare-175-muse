@@ -254,7 +254,7 @@ static lv_obj_t *s_passp, *s_pass_lockp;                   /* Passcode and its L
 static lv_obj_t *s_facep;                                   /* Watch face */
 #if CONFIG_MUSE_BAMBU175
 static lv_obj_t *s_clockp;                                  /* v46 clock style picker */
-static lv_obj_t *s_clock_checks[1];
+static lv_obj_t *s_clock_checks[3];
 static lv_obj_t *s_clock_style_val;                         /* Display page's Clock style value */
 static lv_obj_t *s_rotatep, *s_printerp;                    /* 1.16: Rotation / 3D printer options */
 static lv_obj_t *s_rotate_checks[3];
@@ -4540,8 +4540,8 @@ static void on_clock_sw(lv_event_t *e)
 }
 static const char *clock_style_name(int style)
 {
-    (void)style;
-    return "\xe7\xae\x80\xe7\xba\xa6";   /* 简约: the original minimal face */
+    return style == 2 ? "\xe7\x82\xb9\xe9\x98\xb5"   /* 点阵: dot-matrix face */
+                      : "\xe7\xae\x80\xe7\xba\xa6";   /* 简约: the original minimal face */
 }
 static void on_clock_plug_sw(lv_event_t *e)
 {
@@ -4560,9 +4560,12 @@ static void tick_clock_style(void)
 {
     if (!s_clockp) return;
     int cur = muse_ui_clock175_style();
-    for (int i = 0; i < 1; i++)  /* one face style in this tree */
+    static const int STYLES[2] = { 0, 2 };   /* minimal + dot-matrix */
+    for (int k = 0; k < 2; k++) {
+        int i = STYLES[k];
         if (s_clock_checks[i])
             set_text(s_clock_checks[i], i == cur ? LV_SYMBOL_OK : "");
+    }
     if (s_clock_style_val)
         set_text(s_clock_style_val, clock_style_name(cur));
 }
@@ -4580,7 +4583,9 @@ static void build_clock_style_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
     s_clockp = page(tile, "Clock style", true, &list);
-    for (int i = 0; i < 1; i++) {  /* one face style in this tree */
+    static const int STYLES[2] = { 0, 2 };   /* minimal + dot-matrix */
+    for (int k = 0; k < 2; k++) {
+        int i = STYLES[k];
         row(list, NULL, clock_style_name(i), &s_clock_checks[i],
             on_clock_style_choice, (void *)(intptr_t)i);
         lv_obj_set_style_text_color(s_clock_checks[i], lv_color_hex(COLOR_ACCENT), 0);

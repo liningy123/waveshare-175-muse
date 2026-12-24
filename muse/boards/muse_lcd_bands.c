@@ -1163,7 +1163,7 @@ static inline uint16_t rotate_blend4(uint16_t tl, uint16_t tr,
  * that costs time, never quality. The guarantee runs the other
  * way: passing means every tap is within the cap above.
  */
-#define ROT_FLAT_MASK_SWAPPED 0x9EF7u
+#define ROT_FLAT_MASK_SWAPPED 0x1CEFu   /* 1.24: wider moving flat cap (dR/dB<=3,dG<=7) cuts edge blends on big-digit face; settled stays exact, edges still bilinear */
 
 /* Rows [y, y+h) of the rotated picture into chunk (packed, panel order). */
 static void rotate_piece(const rotate_t *r, const uint16_t *src, uint16_t *chunk, int y, int h)
@@ -1624,7 +1624,17 @@ static void present_plan(const band_t *b, bool whole, bool rot_on, bool rot_sett
          * 60 fps present; a class that cannot fit it honestly
          * presents at 30/20 fps. Even past gear 3 the frame
          * presents whole -- late pieces are counted, not cut. */
-        plan->gear = plan->budget <= p - 300 ? 1 : plan->budget <= 2 * p - 300 ? 2 : 3;
+        /* 1.24 (first big-digit face tore while turning):
+         * rotating presents never take gear 1 (wire+fill cannot
+         * hold 16.8ms on high-contrast digits), fit margin is
+         * 2.5ms not 0.3ms, and gear 4 (15fps whole clear frames)
+         * exists so an over-budget turn slows instead of tearing.
+         * Settled frames keep the same gear rule; sharpness is
+         * unchanged, only slot spacing grows. */
+        plan->gear = plan->budget <= p - 2500 ? 1
+                     : plan->budget <= 2 * p - 2500 ? 2
+                     : plan->budget <= 3 * p - 2500 ? 3 : 4;
+        if (rot_on && plan->gear < 2) plan->gear = 2;
         if (muse_ui_settings_sliding()) {
             /* Gear lock for the slide: gear 1 (16.8 ms) cannot hold
              * wire (~13 ms) + fill + render, gear 3 wastes the drag;

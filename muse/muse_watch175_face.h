@@ -1,6 +1,9 @@
 /*
- * Original minimal watch face for the Waveshare ESP32-S3-Touch-AMOLED-1.75,
+ * Original watch faces for the Waveshare ESP32-S3-Touch-AMOLED-1.75,
  * written for this open-source release (Apache-2.0, see /LICENSE).
+ * Style 2 (dot-matrix / arc text) is inspired by PopkaStudio's
+ * MIT-licensed watchface work (inspired by PopkaStudio, MIT); it is
+ * an original implementation, no code or assets copied.
  */
 #pragma once
 #include "lvgl.h"
@@ -16,6 +19,7 @@ typedef struct {
     int battery;
 } muse_face_data_t;
 
-/* Full-screen 466x466 surface; style is currently always 0. */
+/* Full-screen 466x466 surface. Style 0 = minimal face, style 2 =
+ * dot-matrix face; other values render the minimal face. */
 void muse_face_render(lv_layer_t *layer, const lv_area_t *area, int style,
                       const muse_face_data_t *data);
