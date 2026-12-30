@@ -1,0 +1,105 @@
+--- a/muse/muse_ui.c
++++ b/muse/muse_ui.c
+@@ -284,6 +284,9 @@
+ static int s_setdrag_max_want;     /* 0.22: furthest upward travel this touch (close forensics) */
+ static int s_setdrag_bottom_anchor_y; /* finger y when the list first hit its bottom; -1 none */
+ static int s_setdrag_cur_y;        /* latest finger y (close-drag detent mute) */
++static int s_setdrag_pre_y;        /* WB: pre-claim finger y (flick-to-close) */
++static uint32_t s_setdrag_pre_ms;  /* WB: pre-claim sample time */
++static float s_setdrag_pre_vel;    /* WB: pre-claim finger velocity px/ms */
+ #endif
+ static void settings_drag_tick(void);
+ static void settings_drag_release(void);
+@@ -1415,7 +1418,13 @@
+     int32_t d = s_w < s_h ? s_w : s_h;
+     int64_t dx = 2 * (int64_t)point->x - (s_w - 1);
+     int64_t dy = 2 * (int64_t)point->y - (s_h - 1);
+-    return dx * dx + dy * dy <= (int64_t)d * d;
++    /* WB (ning: push-up close sometimes does nothing): the CST816S reports
++     * touches right at the glass rim slightly outside the inscribed disc
++     * (badge-log 2026-12-30: (136,356) r=181.8, (148,357) r=180.3 of 180),
++     * so a natural push-up starting at the bottom rim was refused as "off
++     * panel/disc" and the gesture did nothing. Allow a 12 px rim margin
++     * (doubled coords +24); the corners are still refused ((0,0) r=254). */
++    return dx * dx + dy * dy <= (int64_t)(d + 24) * (d + 24);
+ }
+ 
+ /* Arm a possible settings drag from a touch-down point. Closed is
+@@ -1460,6 +1469,11 @@
+     s_setdrag_opening = closed;
+     s_setdrag_start = *point;
+     s_setdrag_vel = 0;
++#if CONFIG_MUSE_BOARD_SDGOODS_BADGE
++    s_setdrag_pre_y = point->y;
++    s_setdrag_pre_ms = lv_tick_get();
++    s_setdrag_pre_vel = 0;
++#endif
+     s_setdrag_arm_us = s_setdrag_tracking ? esp_timer_get_time() : 0;
+     if (s_setdrag_tracking) {
+         ESP_LOGI(TAG, "settings drag armed %s at y=%d", closed ? "open" : "close", point->y);
+@@ -1491,7 +1505,11 @@
+ #else
+                    -0.6f
+ #endif
++#if CONFIG_MUSE_BOARD_SDGOODS_BADGE
++                   && y < -24) {   /* WB close feel: a quick short flick closes */
++#else
+                    && y < -s_h / 4) {
++#endif
+             open = false;       /* fling up */
+         } else if (!s_setdrag_opening) {
+             /* 0.5 badge feel: closing snaps shut past a third of the
+@@ -1501,7 +1519,14 @@
+              * already travelled through the list), so 72 px of panel
+              * travel after the claim is a deliberate close. */
+ #if CONFIG_MUSE_BOARD_SDGOODS_BADGE
+-            open = s_setdrag_overscroll ? (y > -72) : (y > -s_h / 3);
++            /* WB close feel (ning: push-up close often bounced back): the
++             * bottom-zone snap needed s_h/3 = 120 px (a real push of 89 px
++             * snapped open again, badge-log 2026-12-30 113775); and after an
++             * overscroll/long-swipe claim the panel starts at 0 at the claim
++             * point, so the old 72 px asked for 125 + 72 = 197 px of travel.
++             * Bottom zone snaps shut past s_h/5 (72 px); a claimed up-swipe
++             * past 24 px. Opening is unchanged. */
++            open = s_setdrag_overscroll ? (y > -10) : (y > -s_h / 5);
+ #else
+             open = y > -s_h / 3;
+ #endif
+@@ -1633,6 +1658,20 @@
+             return;
+         }
+         int want = s_setdrag_opening ? dy : -dy;
++#if CONFIG_MUSE_BOARD_SDGOODS_BADGE
++        /* WB (ning: push-up close often just scrolled the list, "推不上去"):
++         * a quick upward flick is a deliberate close even when shorter than
++         * the 125 px long-swipe; slow drags stay list scrolls. */
++        {
++            uint32_t pnow = lv_tick_get();
++            if (s_setdrag_pre_ms && pnow > s_setdrag_pre_ms) {
++                float pv = (float)(point.y - s_setdrag_pre_y) / (float)(pnow - s_setdrag_pre_ms);
++                s_setdrag_pre_vel = s_setdrag_pre_vel * 0.5f + pv * 0.5f;
++            }
++            s_setdrag_pre_y = point.y;
++            s_setdrag_pre_ms = pnow;
++        }
++#endif
+         /* 1.30 badge: 10 armed pulls claimed only twice (start y
+          * 77-99, CST816 points wander sideways early), so opening
+          * claims on a clear downward travel even with sideways
+@@ -1679,12 +1718,13 @@
+              * 125 px; short scrolls (max_want 0-84 in the log)
+              * still cannot mis-close. Log tag kept for counting. */
+             bool long_swipe = want >= 125;
+-            claim = (over || long_swipe) && want >= 24 && want * 2 > abs(dx);
++            bool flick_up = s_setdrag_pre_vel < -0.55f && want >= 48;
++            claim = (over || long_swipe || flick_up) && want >= 24 && want * 2 > abs(dx);
+             if (claim) {
+                 s_setdrag_overscroll = true;
+                 ESP_LOGI(TAG, "0.22 close claim %s: want=%d room0=%d room_now=%d anchor=%d y=%d",
+-                         over ? "overscroll" : "long-swipe", want, s_setdrag_room0, room_now,
+-                         s_setdrag_bottom_anchor_y, point.y);
++                         over ? "overscroll" : long_swipe ? "long-swipe" : "flick", want,
++                         s_setdrag_room0, room_now, s_setdrag_bottom_anchor_y, point.y);
+             }
+         }
+ #endif

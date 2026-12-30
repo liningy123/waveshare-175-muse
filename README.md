@@ -29,7 +29,7 @@ Muse UI / 语音代码，但**固件、分区表、刷法各自独立，不要�
 |---|---|---|
 | 硬件 | Waveshare ESP32-S3-Touch-AMOLED-1.75，466×466 AMOLED，16 MB Flash | 谷仓电子徽章（SDGOODS），360×360 ST77916 LCD，32 MB Flash |
 | 按键 | 电源键 + BOOT 键 | 只有电源键（右下 4–5 点间靠 5 点），无 BOOT 键 |
-| 固件版本线 | 1.24（本页下文） | 重制版 0.14，compile-verified 未真机验收 |
+| 固件版本线 | 1.24（本页下文） | 重制版 0.23 + WB 修复，真机确认连划不卡死 |
 | 分区表 / 配置 | `partitions_muse_175.csv` / `sdkconfig.muse-waveshare-s3-175` | `partitions_muse_32mb.csv` / `sdkconfig.muse-sdgoods-badge` + `sdkconfig.muse-badge-185` |
 | 刷法 | USB 首刷，之后双槽 OTA / 局域网无线升级 | USB 刷机（地址表见徽章文档），无 OTA 入口 |
 | 文档 | 本 README | [docs/badge-185.md](docs/badge-185.md)：硬件简介、固件、教程、注意事项 |

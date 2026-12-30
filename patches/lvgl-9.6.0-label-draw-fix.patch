@@ -1,0 +1,53 @@
+# LVGL 9.6.0 label draw freeze fix (WB, 2026-12-30)
+#
+# Root cause: with multi-threaded software drawing, the LABEL draw task
+# references the widget text buffer directly (text_local = 0). If the text
+# is rewritten while sliding, lv_draw_label_iterate_characters meets a NUL
+# and lv_text_encoded_next returns 0 without advancing -> the swdraw thread
+# spins forever and the LVGL task waits on the draw unit (control-centre
+# freeze, watchdog restart ~16 s). Same root cause on Waveshare 1.75.
+#
+# Apply to the managed LVGL component (components/lvgl__lvgl) or via the
+# project's cmake lvgl fix mechanism; a clean build re-fetches the
+# component, so do not rely on editing managed_components in place.
+#
+# Verified on device (badge 0.23 + WB): control-centre repeated sliding
+# no longer freezes, 240 s log with zero UI stall. A 600 s soak is still
+# pending.
+
+--- a/src/widgets/label/lv_label.c
++++ b/src/widgets/label/lv_label.c
+@@ draw_main() @@
+     lv_draw_label_dsc_t label_draw_dsc;
+     lv_draw_label_dsc_init(&label_draw_dsc);
+     label_draw_dsc.text = label->text;
++    /* WB fix (control-centre freeze): the LABEL draw task runs on an async
++     * swdraw thread; a pointer to label->text can be freed/reallocated by a
++     * later label update while the task is being drawn -> stale text with a
++     * line length longer than its NUL -> lv_draw_label inner loop spins on
++     * the NUL forever. Own a copy in the task (freed in lv_draw_cleanup_task). */
++    label_draw_dsc.text_local = 1;
+     label_draw_dsc.text_static = label->static_txt;
+     label_draw_dsc.ofs_x = label->offset.x;
+     label_draw_dsc.ofs_y = label->offset.y;
+     label_draw_dsc.text_size = label->text_size;
+ #if LV_LABEL_LONG_TXT_HINT
+     if(label->long_mode != LV_LABEL_LONG_MODE_SCROLL_CIRCULAR &&
+        lv_area_get_height(&txt_coords) >= LV_LABEL_HINT_HEIGHT_LIMIT) {
+-        label_draw_dsc.hint = &label->hint;
++        label_draw_dsc.hint = NULL;   /* WB fix: draw thread must not write into the widget */
+     }
+ #endif
+
+--- a/src/draw/lv_draw_label.c
++++ b/src/draw/lv_draw_label.c
+@@ lv_draw_label_iterate_characters() @@
+             uint32_t letter;
+             uint32_t letter_next;
++            uint32_t wb_prev_off = next_char_offset;
+             lv_text_encoded_letter_next_2(bidi_txt, &letter, &letter_next, &next_char_offset);
++            if(next_char_offset <= wb_prev_off) {
++                /* WB fix: NUL / undecodable byte inside the line: never spin */
++                if(letter == 0) break;
++                next_char_offset = wb_prev_off + 1;
++            }
