@@ -1,0 +1,44 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language goverpermissions and
+# limitations under the License.
+
+# 32 MB flash boards (the SDGOODS badge), 1.31 layout. Same head as
+# partitions_muse.csv (table at 0x10000, nvs/otadata/phy_init and ota_0
+# at the same offsets, so pairing/settings geometry matches the other
+# Muse boards). Everything that is flash-mapped at runtime -- both OTA
+# app slots and the LingTTS model/frontend partitions (mmap'd only
+# while speaking, never embedded: flash-mapped rodata eats PSRAM heap
+# 1:1 on the S3) -- now sits inside the first 16 MB, so the badge no
+# longer needs the experimental 32-bit flash cache map
+# (CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH, dropped in 1.31).
+# The model/frontend keep the sizes partitions_muse_175.csv uses, and
+# sit between the two 6.69 MB app slots; prod_data/prod_bak follow
+# ota_1. apps, files and mg_queue keep partitions_muse.csv's roles,
+# subtypes and offsets past 16 MB (never mmap'd); the span between
+# ota_1's end (0xFF0000) and apps is left unused. OTA doesn't rewrite
+# the table, so a board first flashed with this table keeps it -- and
+# a board on the pre-1.31 table needs a full reflash (table + both
+# slots + model/frontend at their new offsets), not an OTA.
+# Name,          Type, SubType,  Offset,    Size,     Flags
+nvs,             data, nvs,      0x11000,   0xC000,
+otadata,         data, ota,      0x1D000,   0x2000,
+phy_init,        data, phy,      0x1F000,   0x1000,
+ota_0,           app,  ota_0,    0x20000,   0x6B0000,
+lingtts_model,   data, 0x40,     0x6D0000,  0x1D0000,
+lingtts_fe,      data, 0x41,     0x8A0000,  0x90000,
+prod_data,       data, 0x40,     0x930000,  0x1000,
+prod_bak,        data, 0x41,     0x931000,  0x1000,
+ota_1,           app,  ota_1,    0x940000,  0x6B0000,
+apps,            data, littlefs, 0x1A90000, 0x200000,
+files,           data, littlefs, 0x1C90000, 0x200000,
+mg_queue,        data, 0x4D,     0x1E90000, 0x170000,

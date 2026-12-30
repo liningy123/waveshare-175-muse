@@ -1,0 +1,70 @@
+# SDGOODS badge 1.85 experience overlay: the Waveshare 1.75 Muse
+# experience ported to the 360 px badge. Load last, after
+# sdkconfig.muse-sdgoods-badge. Firmware version at time of writing:
+# badge remake 0.14 (compile-verified; see docs/badge-185.md).
+CONFIG_MUSE_BAMBU175=y
+# No printer page polling on the badge.
+# (muse_bambu175_start returns early on this board.)
+#
+# Calls (2026-12-28): same as his Waveshare 1.75 -- screen
+# short tap = realtime voice call over Wi-Fi (tap again hangs up),
+# hold = voice note. The BLE live call and its home disc are gone;
+# BLE itself stays for pairing/provisio(Link core). Whether
+# the badge owner's account VM accepts calls from this gadget's credentials
+# is a hardware-test item; a refusal shows a caption, never a hang.
+CONFIG_MUSE_REALTIME_VOICE=y
+CONFIG_MUSE_REALTIME_VOICE_IDLE_S=120
+# CONFIG_MUSE_GADGET_BLE_AUDIO is not set
+# CONFIG_MUSE_GADGET_BLE_LIVE_CALL is not set
+#
+# Compact voice buffers (compact-buffer profile): returns ~608 KB PSRAM so the
+# chat session + LingTTS + full-frame avatar coexist in 8 MB.
+CONFIG_MUSE_HATCH_COMPACT_BUFFERS=y
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
+CONFIG_LWIP_TCP_WND_DEFAULT=16384
+CONFIG_LV_USE_LODEPNG=y
+# 1.32: LVGL's TJpgDec must stay OFF on the badge. Its jd_prepare/
+# jd_decomp strong symbols override the ROM's (PROVIDE), but LVGL 9.6's
+# JDEC layout differs from the ROM header every own caller compiles
+# against (sizeof 136 vs 124, device @132 vs @120): badge_jpeg_in read
+# jd->device from the pool pointer, so 1.31's snowman frames all failed
+# JDR_INP and cold boot crashed in memcpy. Off = ROM decoder, as
+# designed; the badge never renders LVGL-decoded JPEGs anyway.
+# CONFIG_LV_USE_TJPGD is not set
+CONFIG_LV_USE_FONT_COMPRESSED=y
+# Touch follow as on the author's 1.75 (refresh/indev 8 ms).
+CONFIG_LV_DEF_REFR_PERIOD=8
+# Rotation (2026-12-28): same three modes as his 1.75 --
+# 360 gravity-continuous / fixed 90 / fixed 180, QMI8658 on the
+# board I2C bus, rows in the pull-down control centre.
+CONFIG_MUSE_ROTATE175=y
+# 1.31: the LingTTS model/frontend partitions moved inside the first
+# 16 MB (partitions_muse_32mb.csv: model 0x6D0000, fe 0x8A0000, both
+# OTA slots end by 0xFF0000), so the experimental 32-bit flash cache
+# map (CONFIG_IDF_EXPERIMENTAL_FEATURES /
+# CONFIG_BOOTLOADER_CACHE_32BIT_ADDR_QUAD_FLASH, needed in 1.29/1.30
+# only to mmap the model past 16 MB) is off again. It was never the
+# PSRAM pool shrink: that was the snowman's 2.59 MB of raw RGB565
+# frames in .flash.rodata, which SPIRAM_RODATA/FETCH copy into PSRAM
+# and deduct from the heap (8192-1920-4736-56 = 1480K). 1.31 embeds
+# the frames as JPEG (~286K total) and decodes to a PSRAM frame
+# buffer instead. A pre-1.31 board needs a full
+# reflash for the new table, not an OTA.
+# Wake word stays off: always-listemic on a worn badge (power,
+# false triggers); hold-to-talk is the entry. Revisit if asks.
+# CONFIG_MUSE_WAKEWORD_ENABLE is not set
+CONFIG_MUSE_DEFAULT_VOLUME=60
+CONFIG_LV_FONT_MONTSERRAT_40=y
+CONFIG_LV_FONT_MONTSERRAT_48=y
+
+# 1.30 freeze bisect: one LVGL draw unit (settings' translucent
+# wheel layers + 2 draw threads is freeze suspect #2).
+CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=1
+
+# v2 remake (2026-12-29): font/memory config copied from the
+# Waveshare 1.75 as proven on hardware (the Waveshare 1.75 overlay +
+# sdkconfig.muse-waveshare-s3-175): SPIRAM_FETCH_INSTRUCTIONS +
+# SPIRAM_RODATA + SPIRAM_XIP_FROM_PSRAM all on (base badge profile).
+# The 1.32 experiment turSPIRAM_RODATA off is reverted: on
+# hardware it gave font squares, an empty green call disc (icon
+# bitmap unreadable) and laggy touch. Do not deviate without proof.
