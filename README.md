@@ -1,11 +1,13 @@
 # Waveshare 1.75" Round AMOLED — Muse Firmware
 
-**Version 1.42** (unified numbering; the private build was stamped
-1.0.42) — hardware-flashed and boot/log-verified 2027-01-01.
-Plush home, push-card stack with swipe animation, festival
-screensaver (New Year image hardware-verified on screen), control
-centre, dot-matrix face. See [docs/release-1.42.md](docs/release-1.42.md)
-and [docs/flashing-1.42.md](docs/flashing-1.42.md).
+**Version 1.50** (unified numbering; the private build was stamped
+1.0.50) — hardware-flashed and verified 2027-01-01. Adds a
+read-only approval card (pending approvals shown on the round
+screen; the device credential cannot submit decisions, so
+allow/deny stays on phone/computer) with the dismissed approval
+ID persisted in NVS so it does not re-pop after reboot. See
+[docs/release-1.50.md](docs/release-1.50.md) and
+[docs/flashing-1.50.md](docs/flashing-1.50.md).
 
 Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.75** (base TF-card
 version, 16 MB flash, 8 MB PSRAM, 466×466 CO5300 AMOLED, QMI8658 IMU),
@@ -17,7 +19,7 @@ dual-slot wireless (OTA) updates, and an optional Bambu Lab printer
 status page via Home Assistant.
 
 > 基于 Muse gadget SDK 的微雪 ESP32-S3-Touch-AMOLED-1.75 圆屏固件
-> （1.42 统一版号，2027-01-01 真机刷入并通过启动/日志检查）：
+> （1.50 统一版号，2027-01-01 真机刷入并验证）：
 > 实时语音通话、按键语音、唤醒词、本地中文 TTS、
 > 推送卡片、360° 重力旋转、息屏表盘、设置界面、双槽无线升级，
 > 以及经 Home Assistant 的拓竹打印机状态页。
@@ -31,7 +33,7 @@ Muse UI / 语音代码，但**固件、分区表、刷法各自独立，不要�
 |---|---|---|
 | 硬件 | Waveshare ESP32-S3-Touch-AMOLED-1.75，466×466 AMOLED，16 MB Flash | 谷仓电子徽章（SDGOODS），360×360 ST77916 LCD，32 MB Flash |
 | 按键 | 电源键 + BOOT 键 | 只有电源键（右下 4–5 点间靠 5 点），无 BOOT 键 |
-| 固件版本线 | 1.42（本页下文） | 重制版 0.23 + WB 修复，真机确认连划不卡死 |
+| 固件版本线 | 1.50（本页下文） | 重制版 0.23 + WB 修复，真机确认连划不卡死 |
 | 分区表 / 配置 | `partitions_muse_175.csv` / `sdkconfig.muse-waveshare-s3-175` | `partitions_muse_32mb.csv` / `sdkconfig.muse-sdgoods-badge` + `sdkconfig.muse-badge-185` |
 | 刷法 | USB 首刷，之后双槽 OTA / 局域网无线升级 | USB 刷机（地址表见徽章文档），无 OTA 入口 |
 | 文档 | 本 README | [docs/badge-185.md](docs/badge-185.md)：硬件简介、固件、教程、注意事项 |
@@ -41,8 +43,14 @@ Muse UI / 语音代码，但**固件、分区表、刷法各自独立，不要�
 刷机一律不 erase_flash、不擦 NVS（保配对）；token 经串口写入、
 永不进聊天或仓库。
 
-## Highlights (1.42)
+## Highlights (1.50)
 
+- **Approval card (1.43–1.50)** — pending approvals appear as a
+  read-only card at the front of the push stack (title/body from
+  the server snapshot); submitting allow/deny from the device is
+  rejected by the server (403), so the card only has 知道了，
+  and the dismissed ID is stored in NVS (`appr_done`) so the
+  same approval never re-pops after reboot.
 - **Plush home** — whole-character frame animation (`frames.bin` in
   the `files` partition, not in this repo), Montserrat time, Ready
   state, copied-shape Wi-Fi/battery icons (solid white battery,

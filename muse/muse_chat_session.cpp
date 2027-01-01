@@ -84,6 +84,7 @@ extern "C" {
 }
 #include "muse_chat_priv.h"
 #include "muse_options.h"
+#include "muse_approval.h"   /* 1.43 approval card */
 #include "muse_text.h"   /* 1.20: muse_text_strip_system (red line) */
 #include "sdkconfig.h"
 #if CONFIG_MUSE_REALTIME_VOICE
@@ -273,7 +274,7 @@ static bool s_dma_rest_held;   /* v57: resting low-DMA disconnect; no auto-recon
 
 /* ---- Streams on the connection ---- */
 
-enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE };
+enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE, K_APPROVAL };
 
 struct stream_t {
     int64_t id;
@@ -411,6 +412,22 @@ static muse_options_t *s_option_send, *s_option_save;
 static bool s_option_sending;
 static int64_t s_option_state_us;
 static std::atomic<bool> s_incoming{false};   /* a reply is held: muse_hatch_incoming() */
+/* ---- 1.43 approval card: approvals.snapshot -> 允许 / 拒绝 ---- */
+struct appr_state_t {
+    bool valid;
+    bool sending;
+    uint32_t rev;
+    char id[MUSE_APPROVAL_ID_MAX];
+    char title[MUSE_APPROVAL_TITLE_MAX];
+    char body[MUSE_APPROVAL_BODY_MAX];
+    char allow_kind[MUSE_APPROVAL_KIND_MAX];
+    char deny_kind[MUSE_APPROVAL_KIND_MAX];
+    uint32_t revision;      /* message_revision: expected_message_revision */
+};
+static appr_state_t s_appr;
+static std::atomic<bool> s_appr_req{false};
+static char s_appr_decide[MUSE_APPROVAL_KIND_MAX];
+static int s_appr_try;
 static std::atomic<bool> s_incoming_used{false};   /* a voice task plays them (the Voice PE's doesn't) */
 
 /* Turn milestones, logged together when the turn ends. */
@@ -1008,7 +1025,8 @@ static bool send_reset(int64_t id)
 
 /* Opens a request stream. Returns its id, or 0 if the connection failed. */
 static int64_t open_stream(kind_t kind, const char *verb, const char *path, const char *content_type,
-                           const char *accept, const char *body, bool end_body)
+                           const char *accept, const char *body, bool end_body,
+                           ServiceType svc = ServiceType::Daemon)
 {
     stream_t *slot = nullptr;
     for (auto &s : s_streams) {
@@ -1040,7 +1058,7 @@ static int64_t open_stream(kind_t kind, const char *verb, const char *path, cons
     req.headers = Span<const HeaderView>(hdrs, nh);
     req.body = body ? ConstByteSpan(reinterpret_cast<const uint8_t *>(body), strlen(body)) : ConstByteSpan();
     req.end_body = end_body;
-    auto r = s_conn.session->StartOutboundApplicationRequest(ServiceType::Daemon, id, req,
+    auto r = s_conn.session->StartOutboundApplicationRequest(svc, id, req,
                                                              ByteSpan(s_conn.svc, SCRATCH),
                                                              ByteSpan(s_conn.env, SCRATCH));
     if (!r.ok()) {
@@ -1057,7 +1075,8 @@ static int64_t open_stream(kind_t kind, const char *verb, const char *path, cons
     slot->len = 0;
     slot->overflow = false;
     shrink_line(slot);   /* a stream ended inside a long line's handler kept its buffer */
-    ESP_LOGI(TAG, "stream %lld: %s %s", (long long)id, verb, path);
+    ESP_LOGI(TAG, "stream %lld: %s%s %s", (long long)id,
+             svc == ServiceType::Sentinel ? "[sentinel] " : "", verb, path);
     return id;
 }
 
@@ -3234,6 +3253,157 @@ static void incoming_play(uint32_t gen)
     }
 }
 
+/* ---- 1.43: approval card (approvals.snapshot) ---- */
+
+/* Copy at most cap-1 bytes, never splitting a UTF-8 sequence. */
+static void appr_copy_utf8(char *dst, size_t cap, const char *src)
+{
+    if (!cap) return;
+    if (!src) src = "";
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static const char *jstr(cJSON *o, const char *k)
+{
+    const char *v = o ? cJSON_GetStringValue(cJSON_GetObjectItem(o, k)) : nullptr;
+    return v ? v : "";
+}
+
+static void appr_clear(const char *why)
+{
+    if (s_appr.valid) {
+        ESP_LOGI(TAG, "approval: cleared (%s)", why);
+    }
+    s_appr.valid = false;
+    s_appr.sending = false;
+    s_appr.id[0] = '\0';
+    s_appr.rev++;
+}
+
+/* approvals.snapshot: the first pending approval becomes the card. */
+static void appr_parse_snapshot(cJSON *payload)
+{
+    cJSON *arr = cJSON_GetObjectItem(payload, "pending_approvals");
+    if (!cJSON_IsArray(arr) || cJSON_GetArraySize(arr) <= 0) {
+        appr_clear("none pending");
+        return;
+    }
+    cJSON *a = cJSON_GetArrayItem(arr, 0);
+    const char *id = jstr(a, "approval_id");
+    if (!id[0] || s_appr.sending) return;
+    if (s_appr.valid && !strcmp(s_appr.id, id)) {
+        return;   /* same request still pending (reconnect snapshot) */
+    }
+    cJSON *disp = cJSON_GetObjectItem(a, "display");
+    const char *title = jstr(disp, "action_description");
+    if (!title[0]) title = jstr(disp, "summary_title");
+    if (!title[0]) title = jstr(disp, "display_name");
+    if (!title[0]) title = "Muse";
+    const char *body = jstr(disp, "short_explanation");
+    if (!body[0]) body = jstr(disp, "purpose_summary");
+    if (!body[0]) body = jstr(disp, "action_label");
+    if (!body[0]) body = jstr(disp, "action_description");
+    strlcpy(s_appr.id, id, sizeof(s_appr.id));
+    appr_copy_utf8(s_appr.title, sizeof(s_appr.title), title);
+    appr_copy_utf8(s_appr.body, sizeof(s_appr.body), body);
+    strlcpy(s_appr.allow_kind, "allow_once", sizeof(s_appr.allow_kind));
+    strlcpy(s_appr.deny_kind, "deny", sizeof(s_appr.deny_kind));
+    cJSON *opts = cJSON_GetObjectItem(a, "decision_options");
+    if (cJSON_IsArray(opts)) {
+        bool have_deny = false;
+        int n = cJSON_GetArraySize(opts);
+        for (int i = 0; i < n; i++) {
+            const char *kind = jstr(cJSON_GetArrayItem(opts, i), "kind");
+            if (!strncmp(kind, "allow", 5)) {
+                /* prefer allow_once; otherwise the first allow kind */
+                if (!strcmp(kind, "allow_once") || strcmp(s_appr.allow_kind, "allow_once")) {
+                    strlcpy(s_appr.allow_kind, kind, sizeof(s_appr.allow_kind));
+                }
+            } else if (!strncmp(kind, "deny", 4) && !have_deny) {
+                strlcpy(s_appr.deny_kind, kind, sizeof(s_appr.deny_kind));
+                have_deny = true;
+            }
+        }
+    }
+    cJSON *mrev = cJSON_GetObjectItem(a, "message_revision");
+    s_appr.revision = cJSON_IsNumber(mrev) && mrev->valuedouble > 0 ? (uint32_t)mrev->valuedouble : 0;
+    s_appr.valid = true;
+    s_appr.sending = false;
+    s_appr.rev++;
+    ESP_LOGI(TAG, "approval: pending \"%s\" allow=%s deny=%s rev=%u | %s",
+             s_appr.title, s_appr.allow_kind, s_appr.deny_kind, (unsigned)s_appr.revision, s_appr.body);
+}
+
+/* Submit the queued decision. The public endpoint is
+ * POST /chats/{chatId}/approvals/{approvalId} {"decision": "..."}; on the
+ * gadget's VM session channel the route is tried in a few shapes and the
+ * first that answers (not 404) wins. */
+/* Submit the queued decision. Approval decisions are NOT daemon routes: the
+ * web client sends them on the Sentinel service of the same Noise session:
+ * POST /approvals/{approval_id}/decide with
+ * {"approval_id","decision","notification_channel":"ui"
+ *  ,"expected_message_revision":N}. (muse-cli PROTOCOL.md, sentinel service;
+ * "egress.approval.decide".) The daemon route /chat/approvals/{id} is 403 for
+ * gadget credentials -- sentinel is where approvals live. */
+static void appr_send_try(void)
+{
+    if (!s_appr.valid || !s_connected) {
+        s_appr.sending = false;
+        return;
+    }
+    char path[160];
+    char body[256];
+    snprintf(path, sizeof(path), "/approvals/%s/decide", s_appr.id);
+    if (s_appr.revision > 0) {
+        snprintf(body, sizeof(body),
+                 "{\"approval_id\":\"%s\",\"decision\":\"%s\",\"notification_channel\":\"ui\",\"expected_message_revision\":%u}",
+                 s_appr.id, s_appr_decide, (unsigned)s_appr.revision);
+    } else {
+        snprintf(body, sizeof(body),
+                 "{\"approval_id\":\"%s\",\"decision\":\"%s\",\"notification_channel\":\"ui\"}",
+                 s_appr.id, s_appr_decide);
+    }
+    int64_t id = open_stream(K_APPROVAL, "POST", path, "application/json", "application/json", body, true,
+                             ServiceType::Sentinel);
+    if (!id) {
+        ESP_LOGW(TAG, "approval: could not open [sentinel] %s", path);
+        s_appr.sending = false;
+        return;
+    }
+    ESP_LOGI(TAG, "approval: sentinel POST %s (%s)", path, s_appr_decide);
+}
+
+extern "C" bool muse_approval_snapshot(muse_approval_t *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!s_appr.valid) return false;
+    out->valid = true;
+    out->sending = s_appr.sending;
+    out->rev = s_appr.rev;
+    strlcpy(out->id, s_appr.id, sizeof(out->id));
+    strlcpy(out->title, s_appr.title, sizeof(out->title));
+    strlcpy(out->body, s_appr.body, sizeof(out->body));
+    strlcpy(out->allow_kind, s_appr.allow_kind, sizeof(out->allow_kind));
+    strlcpy(out->deny_kind, s_appr.deny_kind, sizeof(out->deny_kind));
+    return true;
+}
+
+extern "C" bool muse_approval_decide(const char *kind)
+{
+    if (!kind || !kind[0] || !s_appr.valid || s_appr.sending) return false;
+    strlcpy(s_appr_decide, kind, sizeof(s_appr_decide));
+    s_appr.sending = true;
+    s_appr_req.store(true);
+    return true;
+}
+
 static void on_event(cJSON *line)
 {
     if (strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(line, "type")) ?: "", "event") != 0) {
@@ -3250,6 +3420,9 @@ static void on_event(cJSON *line)
         last = v > last ? v : last;
     }
     cJSON *payload = cJSON_GetObjectItem(line, "payload");
+    if (!strcmp(event, "approvals.snapshot")) {
+        appr_parse_snapshot(payload);
+    }
     if (!strcmp(event, "agent.status") && !cJSON_IsTrue(cJSON_GetObjectItem(payload, "is_thread"))) {
         /* The main chat's status, whoever asked: the face shows it while idle.
          * Older servers send only "status", where a finished run is idle too
@@ -3865,7 +4038,8 @@ static void stream_data(stream_t *s, ConstByteSpan data)
         feed_lines(s, data.data(), data.size(), on_dictation_line);
         break;
     case K_CHAT:
-    case K_OPTION_STATE: {
+    case K_OPTION_STATE:
+    case K_APPROVAL: {
         size_t take = data.size() < s->cap - 1 - s->len ? data.size() : s->cap - 1 - s->len;
         if (take < data.size()) s->overflow = true;
         memcpy(s->line + s->len, data.data(), take);
@@ -3935,6 +4109,24 @@ static bool stream_end(stream_t *s, bool ok)
         break;
     }
 #endif
+    case K_APPROVAL: {
+        s->line[s->len] = '\0';
+        int status = s->status;
+        char body[120];
+        strlcpy(body, s->line, sizeof(body));
+        close_stream(s);
+        if (ok) {
+            ESP_LOGI(TAG, "approval: decision %s accepted (HTTP %d) %s", s_appr_decide, status, body);
+            s_appr.valid = false;      /* card leaves now; later snapshots agree */
+            s_appr.sending = false;
+            s_appr.id[0] = '\0';
+            s_appr.rev++;
+        } else {
+            ESP_LOGW(TAG, "approval: sentinel decision refused (HTTP %d) %s", status, body);
+            s_appr.sending = false;
+        }
+        break;
+    }
     default:
         break;
     }
@@ -4338,6 +4530,9 @@ static void hatch_task(void *arg)
         }
 #endif
         pending_expire(now_us());   /* connected or not */
+        if (s_appr_req.exchange(false)) {
+            appr_send_try();   /* 1.43: 允许/拒绝 tapped on the card */
+        }
         if (!s_connected) {
             if (!muse_wifi_connected()) {
                 s_auto_next_us = 0;

@@ -129,6 +129,10 @@ int muse_settings_notify_s(void);
 bool muse_settings_night_sleep(void);
 int muse_settings_night_start_min(void);
 int muse_settings_night_end_min(void);
+/* 1.50: approval id dismissed locally on the watch (知道了 or cleared unread pill),
+ * kept in NVS so a reboot does not pop the same pending approval again. Empty = none. */
+const char *muse_settings_appr_done(void);
+void muse_settings_set_appr_done(const char *id);
 #if CONFIG_MUSE_MOTION_GESTURES
 bool muse_settings_lift_wake(void);
 bool muse_settings_face_down_quiet(void);

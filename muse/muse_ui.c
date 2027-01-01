@@ -34,6 +34,7 @@
 #include <stdatomic.h>
 #include "muse_options_ui.h"
 #include "muse_options.h"
+#include "muse_approval.h"   /* 1.43 approval card (允许/拒绝) */
 
 #include <math.h>
 #include <stdio.h>
@@ -2427,6 +2428,7 @@ static const lv_font_t *caption_font(void)
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
     static lv_font_t font;
     if (!font.get_glyph_dsc) {
+        font = lv_font_unscii_16;
 #if CONFIG_MUSE_EMOJI
         font.fallback = &muse_font_emoji_16;
 #endif
@@ -4856,7 +4858,9 @@ typedef struct {
     lv_obj_t *card, *head, *avatar, *name, *sub, *time;
     lv_obj_t *title, *msg_box, *msg, *chips, *btn_ok, *btn_later, *footer;
     lv_obj_t *opt_box;      /* WBPUSH v2: system-choice option rows (hidden on push cards) */
+    lv_obj_t *ok_lbl, *later_lbl;   /* 1.43: chip labels (已读/稍后 vs 允许/拒绝) */
     bool is_opt;            /* true while this instance shows a system choice */
+    bool is_appr;           /* 1.43: true while this instance shows a pending approval */
 } wb_card_parts_t;
 static wb_card_parts_t s_wb_card;   /* front card */
 static wb_card_parts_t s_wb_back;   /* preview card, visible only mid-swipe */
@@ -4865,6 +4869,14 @@ static bool wb_front_is_opt(void)
 {
 #if CONFIG_MUSE_BAMBU175
     return s_wb_card.is_opt;
+#else
+    return false;
+#endif
+}
+static bool wb_front_is_appr(void)
+{
+#if CONFIG_MUSE_BAMBU175
+    return s_wb_card.is_appr;
 #else
     return false;
 #endif
@@ -4994,6 +5006,10 @@ static void wb_card_set_push(wb_card_parts_t *c, int push_idx, int pos, int tota
 {
     if (!c->card) return;
     c->is_opt = false;
+    c->is_appr = false;
+    if (c->ok_lbl) lv_label_set_text(c->ok_lbl, "\xe5\xb7\xb2\xe8\xaf\xbb");      /* 已读 */
+    if (c->later_lbl) lv_label_set_text(c->later_lbl, "\xe7\xa8\x8d\xe5\x90\x8e"); /* 稍后 */
+    if (c->btn_later) lv_obj_remove_flag(c->btn_later, LV_OBJ_FLAG_HIDDEN);
     if (c->title) {
         lv_label_set_text(c->title, s_unread_title[push_idx]);
         lv_obj_remove_flag(c->title, LV_OBJ_FLAG_HIDDEN);
@@ -5020,6 +5036,7 @@ static void wb_card_set_option(wb_card_parts_t *c, const muse_options_t *q, int 
 {
     if (!c->card) return;
     c->is_opt = true;
+    c->is_appr = false;
     if (c->title) lv_obj_add_flag(c->title, LV_OBJ_FLAG_HIDDEN);
     if (c->chips) lv_obj_add_flag(c->chips, LV_OBJ_FLAG_HIDDEN);
     if (c->footer) {
@@ -5082,6 +5099,41 @@ static void wb_card_set_option(wb_card_parts_t *c, const muse_options_t *q, int 
         lv_obj_set_height(c->opt_box, h);
     }
 }
+
+/* 1.43: a pending approval (allow / deny) shown as a push-style card: the
+ * action as the title, the explanation as the message, and the same two
+ * symmetric chips relabelled 允许 / 拒绝. */
+static void wb_card_set_approval(wb_card_parts_t *c, const muse_approval_t *a, int total, bool live)
+{
+    if (!c->card) return;
+    c->is_opt = false;
+    c->is_appr = true;
+    if (c->title) {
+        lv_label_set_text(c->title, a->title[0] ? a->title : "Muse");
+        lv_obj_remove_flag(c->title, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (c->msg) lv_label_set_text(c->msg, a->body);
+    if (c->opt_box) lv_obj_add_flag(c->opt_box, LV_OBJ_FLAG_HIDDEN);
+    if (c->chips) {
+        /* 1.49: read-only approval card. The gadget credential is scope-gated
+         * on the server (daemon and sentinel approval routes both 403), so a
+         * 允许/拒绝 tap can never be submitted; the card now carries one
+         * 知道了 chip that dismisses it locally (and from the unread pill). */
+        lv_obj_remove_flag(c->chips, LV_OBJ_FLAG_HIDDEN);
+        if (c->btn_ok) lv_obj_remove_flag(c->btn_ok, LV_OBJ_FLAG_HIDDEN);
+        if (c->btn_later) lv_obj_add_flag(c->btn_later, LV_OBJ_FLAG_HIDDEN);
+        if (c->ok_lbl) lv_label_set_text(c->ok_lbl, "\xe7\x9f\xa5\xe9\x81\x93\xe4\xba\x86");   /* 知道了 */
+    }
+    if (c->footer) {
+        if (total > 1) {
+            lv_obj_remove_flag(c->footer, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text_fmt(c->footer, "%d/%d", 1, total);
+        } else {
+            lv_obj_add_flag(c->footer, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    notify_layout_parts_max(c->msg_box, c->msg, live, wb_card_view_max(c));
+}
 #endif
 
 /* WB: notification card stack (up to 5). Every push is a card; the stack is
@@ -5104,17 +5156,45 @@ static bool wb_opt_visible(void)
     if (s_wb_opt_q.generation == s_opt_dismissed_gen) return false;
     return true;
 }
+/* 1.43: a pending approval is stack position 0 (ahead of a system choice).
+ * 1.44: a swipe only collapses the stack; the unread pill brings it back.
+ * 1.49: the card is read-only (server refuses device decisions) -- 知道了 or
+ * clearing the unread pill dismisses this approval locally, by approval id,
+ * and the same approval never pops up again on its own. A new approval (new
+ * id) pops again. */
+EXT_RAM_BSS_ATTR static muse_approval_t s_wb_appr;   /* PSRAM copy, never on the UI stack */
+/* 1.50: the dismissed approval id lives in settings (NVS "appr_done"), so a reboot
+ * does not pop the same still-pending approval again; a new id shows normally. */
+static void wb_appr_dismiss(const char *id)
+{
+    if (id && id[0]) muse_settings_set_appr_done(id);
+}
+static bool wb_appr_visible(void)
+{
+    if (!muse_approval_snapshot(&s_wb_appr)) return false;
+    const char *done = muse_settings_appr_done();
+    if (done[0] && !strcmp(done, s_wb_appr.id)) return false;
+    return true;
+}
+static int wb_special_count(void)
+{
+    return (wb_appr_visible() ? 1 : 0) + (wb_opt_visible() ? 1 : 0);
+}
+static int wb_opt_pos(void)
+{
+    return wb_opt_visible() ? (wb_appr_visible() ? 1 : 0) : -1;
+}
 static int wb_card_total(void)
 {
-    return s_unread_n + (wb_opt_visible() ? 1 : 0);
+    return s_unread_n + wb_special_count();
 }
 static int wb_push_pos(int push_idx)
 {
-    return push_idx + (wb_opt_visible() ? 1 : 0);
+    return push_idx + wb_special_count();
 }
 static int wb_pos_push(int pos)
 {
-    return pos - (wb_opt_visible() ? 1 : 0);
+    return pos - wb_special_count();
 }
 #endif
 /* Compile-safe position/push-index converters for the shared (all-board) code. */
@@ -5149,7 +5229,7 @@ static void wb_unread_chip2(void)
 #if CONFIG_MUSE_BAMBU175
     int n = 0;
     if (!s_notify_active) {
-        n = wb_unread_count() + (wb_opt_visible() ? 1 : 0);
+        n = wb_unread_count() + wb_special_count();
     }
     muse_options_ui_set_unread(n, wb_unread_reopen, wb_unread_clear);
 #else
@@ -5163,6 +5243,7 @@ static void wb_peeks_hide(void)
     if (s_notify_peek2) lv_obj_add_flag(s_notify_peek2, LV_OBJ_FLAG_HIDDEN);
 }
 
+static int s_wb_shown_push = -1;   /* 1.43: push index the front card shows (-1: a special card) */
 static void wb_unread_show(int idx)
 {
 #if CONFIG_MUSE_BAMBU175
@@ -5172,14 +5253,20 @@ static void wb_unread_show(int idx)
     if (idx >= total) idx = 0;
     s_unread_idx = idx;
     s_notify_replay = true;
-    if (idx == 0 && wb_opt_visible()) {
+    if (wb_appr_visible() && idx == 0) {
+        wb_card_set_approval(&s_wb_card, &s_wb_appr, total, true);
+        s_notify_expire_us = 0;   /* an unanswered approval never times out */
+        s_wb_shown_push = -1;
+    } else if (wb_opt_visible() && idx == wb_opt_pos()) {
         wb_card_set_option(&s_wb_card, &s_wb_opt_q, idx, total, true);
         s_notify_expire_us = 0;   /* an unanswered choice never times out */
+        s_wb_shown_push = -1;
     } else {
         int pi = wb_pos_push(idx);
         if (pi < 0) pi = 0;
         if (pi >= s_unread_n) pi = s_unread_n - 1;
         if (pi >= 0) wb_card_set_push(&s_wb_card, pi, idx, total, true);
+        s_wb_shown_push = pi;
         if (s_notify_active && s_notify_expire_us == 0) {
             int dur = muse_settings_notify_s();
             if (dur > 0) s_notify_expire_us = esp_timer_get_time() + (int64_t)dur * 1000000LL;
@@ -5295,8 +5382,10 @@ static void wb_unread_reopen(void)
     int total = wb_card_total();
     if (!s_notify_card || total <= 0) return;
     int pos = -1;
-    if (wb_opt_visible()) {
-        pos = 0;   /* a pending system choice opens first */
+    if (wb_appr_visible()) {
+        pos = 0;   /* a pending approval opens first */
+    } else if (wb_opt_visible()) {
+        pos = wb_opt_pos();   /* then a pending system choice */
     } else {
         for (int i = 0; i < s_unread_n; i++) {
             if (s_unread_flag[i]) { pos = wb_push_pos(i); break; }
@@ -5358,6 +5447,10 @@ static void wb_unread_clear(void)
     bool had_opt = muse_options_snapshot(&s_wb_opt_q) && s_wb_opt_q.status == MUSE_OPTIONS_READY &&
                    s_wb_opt_q.generation != s_opt_dismissed_gen;
     if (had_opt) s_opt_dismissed_gen = s_wb_opt_q.generation;
+    bool had_appr = wb_appr_visible();
+    if (had_appr) {   /* 1.49: clearing unread dismisses the approval locally (new id pops again) */
+        wb_appr_dismiss(s_wb_appr.id);
+    }
     bool had_push = s_unread_n > 0;
     if (had_push) {
         s_unread_n = 0;
@@ -5365,7 +5458,7 @@ static void wb_unread_clear(void)
         s_notify_replay = false;
         wb_peeks_hide();
     }
-    if (had_push || had_opt) wb_unread_chip2();
+    if (had_push || had_opt || had_appr) wb_unread_chip2();
 #else
     if (s_unread_n) {
         s_unread_n = 0;
@@ -5422,7 +5515,7 @@ static void wb_autoscroll_tick(lv_timer_t *t)
     (void)t;
     if (!s_notify_active || !s_notify_card ||
         lv_obj_has_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN)) return;
-    if (s_wb_state != WB_SWIPE_IDLE || s_wb_card.is_opt) return;
+    if (s_wb_state != WB_SWIPE_IDLE || s_wb_card.is_opt || s_wb_card.is_appr) return;
     lv_obj_t *sc = s_wb_card.msg_box;
     if (!sc) return;
     if (lv_obj_get_scroll_top(sc) <= 0 && lv_obj_get_scroll_bottom(sc) <= 0) return;
@@ -5508,7 +5601,9 @@ static void wb_back_prepare(int target)
 {
     int total = wb_card_total();
     if (!s_wb_back.card || target < 0 || target >= total) return;
-    if (target == 0 && wb_opt_visible()) {
+    if (wb_appr_visible() && target == 0) {
+        wb_card_set_approval(&s_wb_back, &s_wb_appr, total, false);
+    } else if (wb_opt_visible() && target == wb_opt_pos()) {
         wb_card_set_option(&s_wb_back, &s_wb_opt_q, target, total, false);
     } else {
         int pi = wb_pos_push(target);
@@ -5557,8 +5652,10 @@ static void wb_swipe_tick(lv_timer_t *t)
         int total = wb_card_total();
         wb_swipe_reset_styles();
         if (target < 0) {
-            /* Lone system-choice card swiped off: collapse the stack; the
-             * question stays pending and the unread pill comes back. */
+            /* Lone system-choice/approval card swiped off: collapse the stack;
+             * the question stays pending and the unread pill comes back
+             * (1.44: an approval stays in the pill and reopens at position 0). */
+            s_wb_shown_push = -1;
             wb_back_hide();
             s_wb_target = -1;
             s_wb_dir = 0;
@@ -5652,8 +5749,8 @@ static void on_notify_pressing(lv_event_t *e)
             wb_back_prepare(s_wb_target);
         }
     }
-    if (total > 1 || wb_opt_visible()) {
-        /* Multi-card swipe, or the lone option card sliding off to collapse. */
+    if (total > 1 || wb_opt_visible() || wb_appr_visible()) {
+        /* Multi-card swipe, or the lone option/approval card sliding off to collapse. */
         dx = wb_swipe_clamp(dx, -WB_SWIPE_TRAVEL, WB_SWIPE_TRAVEL);
     } else {
         dx = wb_swipe_clamp(dx, -WB_SWIPE_SINGLE, WB_SWIPE_SINGLE);
@@ -5674,8 +5771,8 @@ static void on_notify_released(lv_event_t *e)
     int total = wb_card_total();
     if (total > 1 && s_wb_target >= 0 && wb_swipe_abs(dx) >= WB_SWIPE_THRESHOLD) {
         wb_swipe_start(WB_SWIPE_OUT, dx, s_wb_dir < 0 ? -WB_SWIPE_TRAVEL : WB_SWIPE_TRAVEL, 12);
-    } else if (total == 1 && s_wb_card.is_opt && wb_swipe_abs(dx) >= WB_SWIPE_THRESHOLD) {
-        s_wb_target = -1;        /* slide the lone choice card off (collapse, keep pending) */
+    } else if (total == 1 && (s_wb_card.is_opt || s_wb_card.is_appr) && wb_swipe_abs(dx) >= WB_SWIPE_THRESHOLD) {
+        s_wb_target = -1;        /* slide the lone choice/approval card off (collapse, keep pending) */
         wb_swipe_start(WB_SWIPE_OUT, dx, s_wb_dir < 0 ? -WB_SWIPE_TRAVEL : WB_SWIPE_TRAVEL, 12);
     } else {
         wb_swipe_start(WB_SWIPE_BACK, dx, 0, 9);
@@ -5733,6 +5830,59 @@ static void wb_option_close_after_pick(void)
 static uint32_t s_opt_seen_gen;
 static uint32_t s_opt_revision_seen;
 static bool s_opt_was_vis;
+
+/* 1.43: open the card stack for a new approval or system choice (the old
+ * auto-expand, shared by both). */
+static void wb_stack_popup(void)
+{
+    if (s_image_mutex) xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+    s_notify_active = true;
+    s_notify_pending_show = false;
+    s_notify_pending_hide = false;
+    s_notify_expire_us = 0;
+    if (s_notify_card) {
+        lv_obj_remove_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_notify_card);
+    }
+    wb_unread_show(0);
+    wb_unread_chip2();
+    if (s_caption_lbl) lv_obj_add_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
+    if (s_reply_lbl) lv_obj_add_flag(s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
+    muse_state_set_asleep(false);
+    muse_state_poke();
+    alert_start_until(INT64_MAX);
+    if (s_image_mutex) xSemaphoreGive(s_image_mutex);
+}
+
+/* 1.43: an approval / choice card appeared or vanished while the stack is on
+ * screen: keep the push that was being read, else show the new front card,
+ * else close the stack. */
+static void wb_stack_resettle(void)
+{
+    wb_swipe_stop_timer();
+    s_wb_state = WB_SWIPE_IDLE;
+    s_wb_dx = 0; s_wb_dir = 0; s_wb_target = -1; s_wb_moved = false;
+    wb_back_hide();
+    wb_swipe_reset_styles();
+    if (s_wb_shown_push >= 0 && s_wb_shown_push < s_unread_n) {
+        wb_unread_show(wb_push_pos(s_wb_shown_push));
+    } else if (wb_card_total() > 0) {
+        wb_unread_show(0);
+    } else {
+        s_wb_shown_push = -1;
+        s_notify_active = false;
+        s_notify_expire_us = 0;
+        s_notify_pending_show = false;
+        s_notify_pending_hide = false;
+        s_notify_replay = false;
+        lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+        wb_peeks_hide();
+        atomic_store(&s_alert_on, false);
+        wb_unread_chip2();
+        notify_gone_redraw();
+    }
+}
+
 static void wb_options_tick(bool available)
 {
     if (!s_notify_card) return;
@@ -5747,23 +5897,7 @@ static void wb_options_tick(bool available)
         s_opt_seen_gen = gen;
         s_opt_revision_seen = rev;
         if (!s_notify_active) {
-            if (s_image_mutex) xSemaphoreTake(s_image_mutex, portMAX_DELAY);
-            s_notify_active = true;
-            s_notify_pending_show = false;
-            s_notify_pending_hide = false;
-            s_notify_expire_us = 0;
-            if (s_notify_card) {
-                lv_obj_remove_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_move_foreground(s_notify_card);
-            }
-            wb_unread_show(0);
-            wb_unread_chip2();
-            if (s_caption_lbl) lv_obj_add_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
-            if (s_reply_lbl) lv_obj_add_flag(s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
-            muse_state_set_asleep(false);
-            muse_state_poke();
-            alert_start_until(INT64_MAX);
-            if (s_image_mutex) xSemaphoreGive(s_image_mutex);
+            wb_stack_popup();
         }
     }
     /* Same question, new revision (question text, selection state...). */
@@ -5775,36 +5909,36 @@ static void wb_options_tick(bool available)
     }
     /* The option card appeared or vanished while the stack is on screen. */
     if (vis != s_opt_was_vis) {
-        bool before = s_opt_was_vis;
         s_opt_was_vis = vis;
         wb_unread_chip2();
         if (s_notify_active && s_notify_card) {
-            int keep_push = -1;
-            bool front_opt = s_wb_card.is_opt;
-            int old_pos = s_unread_idx;
-            /* settle any running swipe against the old content mapping */
-            wb_swipe_stop_timer();
-            s_wb_state = WB_SWIPE_IDLE;
-            s_wb_dx = 0; s_wb_dir = 0; s_wb_target = -1; s_wb_moved = false;
-            wb_back_hide();
-            wb_swipe_reset_styles();
-            if (!front_opt) keep_push = before ? old_pos - 1 : old_pos;
-            if (keep_push >= 0 && keep_push < s_unread_n) {
-                wb_unread_show(wb_push_pos(keep_push));
-            } else if (wb_card_total() > 0) {
-                wb_unread_show(0);
-            } else {
-                s_notify_active = false;
-                s_notify_expire_us = 0;
-                s_notify_pending_show = false;
-                s_notify_pending_hide = false;
-                s_notify_replay = false;
-                lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
-                wb_peeks_hide();
-                atomic_store(&s_alert_on, false);
-                wb_unread_chip2();
-                notify_gone_redraw();
-            }
+            wb_stack_resettle();
+        }
+    }
+}
+
+/* 1.43: keep the stack in sync with a pending approval (approvals.snapshot).
+ * A new approval opens the stack at position 0 (ahead of choices/pushes);
+ * one answered here or elsewhere leaves like a choice card did. */
+static char s_appr_seen_id[MUSE_APPROVAL_ID_MAX];
+static bool s_appr_was_vis;
+static void wb_approval_tick(bool available)
+{
+    if (!s_notify_card) return;
+    bool vis = wb_appr_visible();
+    if (vis && strcmp(s_appr_seen_id, s_wb_appr.id) != 0) {
+        strlcpy(s_appr_seen_id, s_wb_appr.id, sizeof(s_appr_seen_id));
+        if (available && !s_notify_active) {
+            wb_stack_popup();
+        } else if (s_notify_active && s_wb_card.is_appr && s_wb_state == WB_SWIPE_IDLE) {
+            wb_unread_show(s_unread_idx);
+        }
+    }
+    if (vis != s_appr_was_vis) {
+        s_appr_was_vis = vis;
+        wb_unread_chip2();
+        if (s_notify_active && s_notify_card) {
+            wb_stack_resettle();
         }
     }
 }
@@ -5915,6 +6049,12 @@ static void on_notify_later(lv_event_t *e)
         xSemaphoreGive(s_image_mutex);
         return;
     }
+#if CONFIG_MUSE_BAMBU175
+    if (wb_front_is_appr()) {   /* 1.49: the approval card's only chip is 知道了 */
+        xSemaphoreGive(s_image_mutex);
+        return;
+    }
+#endif
     if (wb_front_is_opt()) {   /* the choice card has no 稍后 chip */
         xSemaphoreGive(s_image_mutex);
         return;
@@ -5966,6 +6106,18 @@ static void on_notify_clicked(lv_event_t *e)
         xSemaphoreGive(s_image_mutex);
         return;
     }
+#if CONFIG_MUSE_BAMBU175
+    if (wb_front_is_appr()) {   /* 1.49: 知道了 -- dismiss this approval locally, then next card / close */
+        wb_card_anim_cancel();
+        if (wb_appr_visible()) {
+            wb_appr_dismiss(s_wb_appr.id);
+        }
+        wb_stack_resettle();
+        xSemaphoreGive(s_image_mutex);
+        notify_gone_redraw();
+        return;
+    }
+#endif
     if (wb_front_is_opt()) {   /* the choice card has no 知道了 chip */
         xSemaphoreGive(s_image_mutex);
         return;
@@ -6102,10 +6254,10 @@ static void wb_notify_card_build(wb_card_parts_t *c, bool interactive)
     lv_obj_set_style_radius(c->btn_ok, 22, 0);
     lv_obj_set_style_bg_opa(c->btn_ok, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(c->btn_ok, lv_color_hex(0xb8a1ff), 0);
-    lv_obj_t *ok_lbl = make_label(c->btn_ok, caption_font(), 0x1a1230);
-    lv_label_set_text(ok_lbl, "\xe5\xb7\xb2\xe8\xaf\xbb");   /* 1.0.18: 已读 */
-    lv_obj_center(ok_lbl);
-    lv_obj_remove_flag(ok_lbl, LV_OBJ_FLAG_CLICKABLE);
+    c->ok_lbl = make_label(c->btn_ok, caption_font(), 0x1a1230);
+    lv_label_set_text(c->ok_lbl, "\xe5\xb7\xb2\xe8\xaf\xbb");   /* 1.0.18: 已读 */
+    lv_obj_center(c->ok_lbl);
+    lv_obj_remove_flag(c->ok_lbl, LV_OBJ_FLAG_CLICKABLE);
     c->btn_later = lv_button_create(c->chips);
     lv_obj_remove_style_all(c->btn_later);
     lv_obj_set_size(c->btn_later, 140, 44);   /* 1.0.20: symmetric to btn_ok */
@@ -6115,10 +6267,10 @@ static void wb_notify_card_build(wb_card_parts_t *c, bool interactive)
     lv_obj_set_style_border_color(c->btn_later, lv_color_hex(0x5a4b92), 0);
     lv_obj_set_style_border_opa(c->btn_later, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(c->btn_later, 1, 0);
-    lv_obj_t *later_lbl = make_label(c->btn_later, caption_font(), 0xe2dbff);
-    lv_label_set_text(later_lbl, "\xe7\xa8\x8d\xe5\x90\x8e");   /* later */
-    lv_obj_center(later_lbl);
-    lv_obj_remove_flag(later_lbl, LV_OBJ_FLAG_CLICKABLE);
+    c->later_lbl = make_label(c->btn_later, caption_font(), 0xe2dbff);
+    lv_label_set_text(c->later_lbl, "\xe7\xa8\x8d\xe5\x90\x8e");   /* later */
+    lv_obj_center(c->later_lbl);
+    lv_obj_remove_flag(c->later_lbl, LV_OBJ_FLAG_CLICKABLE);
 
     /* WBPUSH v2: option rows for a system choice card; hidden on pushes. */
     c->opt_box = lv_obj_create(card);
@@ -7656,7 +7808,7 @@ static void fest_maybe_fetch(int fest)
     if (xTaskCreate(fest_fetch_task, "fest175", 8192, NULL, 3, NULL) != pdPASS)
         atomic_store(&s_fest_fetching, false);
 }
-LV_FONT_DECLARE(muse_font_plush_time_74);
+LV_FONT_DECLARE(font_wf_semibold_56);
 
 /* 1.16 memory trace (ning: foreground-only loading): one line at
  * weather-face enter/exit, back-to-main and pre-TTS, so a hardware
@@ -8110,7 +8262,7 @@ static void on_clock_draw(lv_event_t *e)
     lv_layer_t *layer = lv_event_get_layer(e);
     lv_area_t area;
     lv_obj_get_coords(lv_event_get_target_obj(e), &area);
-    muse_face_data_t data;
+    muse_sr_data_t data;
     memset(&data, 0, sizeof(data));
     data.time_ok = muse_clock_local(&data.time);
     if (!data.time_ok) {
@@ -8127,7 +8279,12 @@ static void on_clock_draw(lv_event_t *e)
         xSemaphoreGive(s_clock_wx_mux);
     }
     int fest_pre = fest_effective(&data.time, data.time_ok);
-    (void)fest_pre;
+    if (s_clock_style == 1 && fest_pre < 0) {
+        data.image = clock175_face5_image();   /* 1.12: weather bg */
+        if (data.weather_valid)
+            data.wx_image = clock175_wx_image(data.code,
+                data.time.tm_hour < 6 || data.time.tm_hour >= 18);
+    }
     muse_power_t pw = muse_state_power();
     data.battery_valid = pw.battery_pct >= 0;
     data.battery = pw.battery_pct;
@@ -8152,7 +8309,7 @@ static void on_clock_draw(lv_event_t *e)
                  data.time.tm_mon + 1, data.time.tm_mday, FESTS[fest].cn);
         lv_draw_label_dsc_t l; lv_draw_label_dsc_init(&l);
         l.color = lv_color_hex(0xFFF8E8); l.align = LV_TEXT_ALIGN_CENTER;
-        l.font = &muse_font_plush_time_74; l.text = tbuf; l.text_local = 1;
+        l.font = &font_wf_semibold_56; l.text = tbuf; l.text_local = 1;
         lv_area_t ta = {area.x1, area.y1 + 306, area.x1 + 465, area.y1 + 306 + 70};
         lv_draw_label(layer, &l, &ta);
         l.color = lv_color_hex(0xECC780);
@@ -8161,7 +8318,7 @@ static void on_clock_draw(lv_event_t *e)
         lv_draw_label(layer, &l, &da);
         return;
     }
-    muse_face_render(layer, &area, s_clock_style, &data);
+    muse_sr_render(layer, &area, s_clock_style, &data);
 }
 
 static void build_clock175(void)
@@ -8855,6 +9012,7 @@ static void update_chrome(float now)
                      lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN);
 #if CONFIG_MUSE_BAMBU175
     wb_options_tick(opt_avail);   /* system choice lives in the card stack */
+    wb_approval_tick(opt_avail);  /* 1.43: pending approval card (允许/拒绝) */
 #endif
     muse_options_ui_tick(opt_avail);
 #if CONFIG_MUSE_PLUSH175

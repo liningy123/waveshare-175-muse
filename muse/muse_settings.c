@@ -30,6 +30,7 @@
 #endif
 
 #include "muse_link.h"
+#include "muse_approval.h"   /* 1.50: MUSE_APPROVAL_ID_MAX for the dismissed approval id */
 #include "muse_notify_time.h"   /* 1.31: push-card choices / default */
 #include "muse_owner_keys.h"
 #include "muse_server_hosts.h"
@@ -51,6 +52,7 @@ static struct {
     bool night_sleep;     /* 1.35: Display > Night sleep schedule on/off */
     uint16_t night_start_min, night_end_min;   /* minutes since midnight */
     bool sleep_charged;   /* Display > Sleep when charged: true = Always (the default), false = Never */
+    char appr_done[MUSE_APPROVAL_ID_MAX];   /* 1.50: approval id dismissed on the watch (NVS "appr_done") */
     uint8_t talk;       /* muse_talk_mode_t */
     bool haptics;       /* the motor's buzz at the talk threshold */
     bool developer;     /* Developer mode: off by default */
@@ -284,6 +286,7 @@ esp_err_t muse_settings_init(void)
         memset(s.token, 0, sizeof(s.token));
     }
     s.token[MUSE_TOKEN_MAX] = '\0';
+    load_str("appr_done", s.appr_done, sizeof(s.appr_done));   /* 1.50 */
 
     s.volume = clampi(s.volume, 0, 100);
     s.mic_gain = clampi(s.mic_gain, 0, MUSE_MIC_GAIN_MAX);
@@ -670,6 +673,21 @@ void muse_settings_set_night_end_min(int mins)
     s.night_end_min = night_min_clamp(mins);
     nvs_set_u16(s_nvs, "night_e", s.night_end_min);
     nvs_commit(s_nvs);
+}
+
+/* 1.50: the approval card's local dismissal survives a reboot (NVS "appr_done"). */
+const char *muse_settings_appr_done(void)
+{
+    return s.appr_done;
+}
+
+void muse_settings_set_appr_done(const char *id)
+{
+    size_t n = id ? strlen(id) : 0;
+    if (n >= sizeof(s.appr_done)) n = sizeof(s.appr_done) - 1;
+    if (n) memcpy(s.appr_done, id, n);
+    s.appr_done[n] = '\0';
+    save_str("appr_done", s.appr_done);
 }
 
 void muse_settings_set_text_size(int size)
