@@ -475,8 +475,13 @@ static void tick_battery(void)
      * beside the nub marks it. Percentage always inside, white while
      * the fill is short (digits over the dark empty part), black once
      * the bright fill reaches under them. */
-    int seg = p.battery_pct <= 20 ? 0 : p.battery_pct <= 60 ? 1 : p.battery_pct <= 80 ? 2 : 3;
-    int state = seg + (p.usb ? 10 : 0);
+    /* 1.38 (ning): four tiers with the brightest green reserved for full:
+     * <=20 % red, 21-60 % orange, 61-99 % green, full (100 % or the charger's
+     * own done flag) bright green. Charging stays marked by the bolt, not by
+     * a separate colour (5 colour steps read as noise on a 2-3 mm icon). */
+    bool full = p.battery_pct >= 100 || (p.usb && p.charge_done);
+    int seg = p.battery_pct <= 20 ? 0 : p.battery_pct <= 60 ? 1 : !full ? 2 : 3;
+    int state = seg + (p.usb ? 10 : 0) + (p.charge_done ? 20 : 0);
     if (p.battery_pct != shown_pct || state != shown_state) {
         static const uint32_t seg_color[4] = { COLOR_BATT_20, COLOR_BATT_60, COLOR_BATT_80, COLOR_BATT_100 };
         uint32_t c = seg_color[seg];

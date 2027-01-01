@@ -91,10 +91,10 @@ static const muse_lang_entry_t ZH[] = {
     { "Working", "工作中" },
     { "Needs approval", "需要批准" },
     { "Out of credits", "额度用完" },
-    { "Options", "选项" },
+    { "Options", "通知" },
     /* Captions/hints the firmware generates itself (muse_app/home/input/
      * ui/voice/wakeword/chat): shown through muse_lang_message, so the
-     * English source stays for other boards and only this board's screen
+     * English source stays for other boards and only ning's screen
      * reads Chinese. Format conversions kept. */
     { "Waking up...", "正在醒来..." },
     { "ASKING MUSE...", "正在问 Muse..." },
@@ -143,7 +143,7 @@ static const muse_lang_entry_t ZH[] = {
     /* State label names (muse_ui MODE_NAMES / idle / link / power),
      * read through muse_lang_status, which only looks in this table. */
     { "Waking up", "正在醒来" },
-    { "Ready", "就绪" },
+    { "Ready", "Ready"   /* 1.0.14 (ning): shows Ready, not the Chinese word */ },
     { "Error", "出错了" },
     { "Goodbye", "再见" },
     { "Wi-Fi off", "Wi-Fi 已关" },
@@ -171,8 +171,8 @@ static const muse_lang_entry_t ZH[] = {
     { "Making something", "正在制作" },
     { "Waiting for approval", "等你批准" },
     { "Needs your approval", "需要你批准" },
-    { "Idle", "就绪" },
-    { "Online", "就绪" },
+    { "Idle", "Ready"   /* 1.0.14 (ning): shows Ready, not the Chinese word */ },
+    { "Online", "Ready"   /* 1.0.14 (ning): shows Ready, not the Chinese word */ },
     { "Completed", "做完了" },
     { "Failed", "失败了" },
     /* Choice card status lines (muse_options_result detail and the
@@ -213,7 +213,7 @@ static const char *zh_lookup(const char *en)
  * Bluetooth is 蓝牙, SDK, VM, MAC, IP, HA) stay as they are. */
 static const muse_lang_entry_t ZH_MENU[] = {
     /* Home rows and page titles */
-    { "Settings", "设置" },
+    { "Settings", "控制中心" },   /* test 1.0: the pull-down is the control centre */
     { "Sound", "声音" },
     { "Display", "显示" },
     { "Talk", "说话" },
@@ -232,12 +232,12 @@ static const muse_lang_entry_t ZH_MENU[] = {
     { "Plugged clock", "插电常亮" },
     { "Clock style", "表盘模式" },
     { "Wireless update", "无线升级" },
-    { "Printer page", "3D打印机开启页" },
+    { "Printer page", "打印机状态页" },
     { "Auto rotation", "自动旋转" },
     { "Rotation mode", "旋转模式" },
     { "Printer HA", "HA打印机" },
     { "Printer token", "打印机令牌" },
-    { "3D printer options", "3D打印机选项" },
+    { "3D printer options", "3D打印机" },
     { "Fixed rotation angle", "固定旋转角度" },
     { "Where printer status comes from; needed when setting up the printer.",
       "打印机状态来源，设置打印机时需要填写" },
@@ -270,8 +270,8 @@ static const muse_lang_entry_t ZH_MENU[] = {
     { "Both", "两者" },
     { "Screen", "屏幕" },
     { "Button", "按键" },
-    { "Ready", "就绪" },
-    { "Options", "选项" },
+    { "Ready", "Ready"   /* 1.0.14 (ning): shows Ready, not the Chinese word */ },
+    { "Options", "通知" },
     { "Needs approval", "需要批准" },
     { "Working", "工作中" },
     { "No phone", "无手机" },
@@ -509,14 +509,15 @@ static const muse_lang_entry_t ZH_MENU[] = {
     /* 1.20 (ning: 设置里还有英文): the rows/values/notes added since
      * v25 that had no entry and fell back to English, plus the status
      * detail lines muse_settings_ui.c now looks up with T(). */
-    { "Battery double-tap", "电池双击亮屏" },
-    { "Double-tap wakes the dark screen. On battery this keeps touch scanning while dark, so standby is much shorter.",
-      "双击唤醒黑屏。电池供电时黑屏仍扫描触摸，待机明显变短。" },
+    { "Double-tap wakes the screen while plugged in or while the screen clock shows. On battery the dark screen sleeps deeply; a button or a push wakes it.",
+      "插电时或表盘亮着时，双击可亮屏。电池供电时黑屏深度休眠，按键或推送唤醒。" },
     { "Run apps", "运行应用" },
     { "Apps", "应用" },
     { "Phone camera", "手机相机" },
     { "SD card", "SD 卡" },
     { "End %d:%02d", "结束 %d:%02d" },
+    { "This software uses the CJK font font.",
+      "本软件使用 CJK font 字体。This software uses the CJK font font." },
     { "%d h %02d min", "%d 小时 %02d 分钟" },
     { "Pair in the Muse app", "在 Muse 应用里配对" },
     { "Waiting for Wi-Fi", "等待 Wi-Fi" },

@@ -64,8 +64,10 @@ static const char *TAG = "rotate175";
 #define DIZZY_ACC_HI_MG 1550
 #define DIZZY_ACC_LO_MG 550
 #define DIZZY_WINDOW_MS 120     /* the two thresholds within this window */
-#define DIZZY_SHOW_MS 2800   /* v55: spiral turn needs the time */
-#define DIZZY_COOLDOWN_MS 3000
+#define DIZZY_SHOW_MS 4000   /* 1.29: the whole timeline -- startle, accelerating
+                              * spiral sway, sitting dazed, head shake, pop up */
+#define DIZZY_COOLDOWN_MS 4600  /* from the trigger: 0.6 s of calm after the show
+                                 * before another shake can start it again */
 #define DIZZY_BOOT_SHIELD_MS 6000  /* v54: no dizzy while being picked up at boot */
 
 static bool s_enabled = true;   /* NVS "on", default on (ning asked for it) */
@@ -93,6 +95,7 @@ static bool s_dizzy_armed;   /* set once a calm sample is seen after the shield 
 
 static atomic_int s_phi_mdeg;
 static atomic_bool s_dizzy;
+static _Atomic int64_t s_dizzy_start_pub_us;  /* 1.29: timeline start, for progress */
 static atomic_bool s_touch_down;
 
 void muse_rotate175_set_touch(bool down) { atomic_store(&s_touch_down, down); }
@@ -132,6 +135,21 @@ bool muse_rotate175_dizzy(void)
     return atomic_load(&s_dizzy);
 }
 
+float muse_rotate175_dizzy_progress(void)
+{
+    int64_t start = atomic_load(&s_dizzy_start_pub_us);
+    if (!start) return 0.0f;
+    float p = (float)(esp_timer_get_time() - start) / (DIZZY_SHOW_MS * 1000.0f);
+    if (p <= 0.0f) p = 0.001f;   /* just triggered: on show, never read as idle */
+    return p > 1.0f ? 1.0f : p;
+}
+
+static void dizzy_clear(void)
+{
+    atomic_store(&s_dizzy, false);
+    atomic_store(&s_dizzy_start_pub_us, 0);
+}
+
 static void nvs_load(void)
 {
     if (s_loaded) return;
@@ -166,7 +184,7 @@ void muse_rotate175_set_enabled(bool on)
     nvs_load();
     s_enabled = on;
     nvs_save("on", on ? 1 : 0);
-    if (!on) atomic_store(&s_dizzy, false);
+    if (!on) dizzy_clear();
     ESP_LOGI(TAG, "rotation %s", on ? "on" : "off (picture back to 0, IMU off)");
 }
 
@@ -302,7 +320,7 @@ static void tick(lv_timer_t *timer)
     bool want_imu = s_enabled && (!muse_state_asleep() || clock_showing);
     if (!want_imu) {
         imu_set(false);
-        atomic_store(&s_dizzy, false);
+        dizzy_clear();
         if (!s_enabled) drive_phi(0.0f, dt, now);   /* spring home, no IMU needed */
         return;
     }
@@ -344,11 +362,12 @@ static void tick(lv_timer_t *timer)
     if (now < s_dizzy_until_us) {
         atomic_store(&s_dizzy, true);
     } else {
-        atomic_store(&s_dizzy, false);
+        dizzy_clear();
         if (now >= s_dizzy_cooldown_us &&
             now - s_gyro_hot_us < DIZZY_WINDOW_MS * 1000 &&
             now - s_acc_hot_us < DIZZY_WINDOW_MS * 1000 &&
             s_dizzy_armed && dizzy_allowed()) {
+            atomic_store(&s_dizzy_start_pub_us, now);
             s_dizzy_until_us = now + DIZZY_SHOW_MS * 1000;
             s_dizzy_cooldown_us = now + DIZZY_COOLDOWN_MS * 1000;
             atomic_store(&s_dizzy, true);
@@ -483,7 +502,7 @@ void muse_rotate175_init(void)
         return;
     }
     lv_timer_create(tick, SAMPLE_MS, NULL);
-    ESP_LOGI(TAG, "1.08 rotation %s, mode %s (QMI8658 16ms sampling, TE present scheduler measured gear 1/2/3 TE periods never abort mid-frame, render-once cached-frame rotate-refresh, Boot/power/speaker icons fixed to keys, Wi-Fi left battery right with Hey Muse mic between them when on, clock follows rotation mode, magnetic cardinal well, motion-nearest/settled-bilinear rotation sampling, dizzy boot shield, Noto Sans SC, settings follows rotation no upright spring, touch-frozen phi)",
+    ESP_LOGI(TAG, "1.08 rotation %s, mode %s (QMI8658 16ms sampling, TE present scheduler measured gear 1/2/3 TE periods never abort mid-frame, render-once cached-frame rotate-refresh, Boot/power/speaker icons fixed to keys, Wi-Fi left battery right with Hey Muse mic between them when on, clock follows rotation mode, magnetic cardinal well, motion-nearest/settled-bilinear rotation sampling, dizzy boot shield, CJK font, settings follows rotation no upright spring, touch-frozen phi)",
              s_enabled ? "on" : "off",
              s_mode == MUSE_ROTATE175_360 ? "360" :
              s_mode == MUSE_ROTATE175_90 ? "90" : "180");

@@ -56,6 +56,32 @@ unsigned muse_pmu_poll_key(void);
 
 esp_err_t muse_pmu_read_power(muse_power_t *out);
 
+/* Explicit charger setup for a board's known cell (1.29). The AXP2101's
+ * charge registers otherwise keep whatever the eFuse / earlier firmware
+ * left (input limit POR is only 500 mA, shared with the system), so a
+ * board that knows its cell states every value and gets them written and
+ * read back. All values must be exact datasheet steps:
+ *   iin_ma   VBUS input limit REG16[2:0]: 100/500/900/1000/1500/2000
+ *   ipre_ma  pre-charge REG61[3:0]: 25 mA steps to 200
+ *   icc_ma   constant current REG62[4:0]: 25 mA steps to 200, then
+ *            100 mA steps to 1000
+ *   iterm_ma termination REG63[3:0] (enable bit set): 25 mA steps to 200
+ *   cv_mv    charge voltage REG64[2:0]: 4000/4100/4200/4350/4400
+ *            (code 0 is 4.6 V in the datasheet and is never written)
+ * Reserved bits are preserved. Idempotent within a boot: a repeat call
+ * with the same values (early_power's charge-dark poll, then init) is a
+ * no-op. ESP_ERR_INVALID_STATE without a PMU, ESP_ERR_INVALID_ARG for a
+ * value that is not a datasheet step, ESP_ERR_INVALID_RESPONSE when the
+ * read-back does not match what was written. */
+typedef struct {
+    uint16_t iin_ma;
+    uint16_t ipre_ma;
+    uint16_t icc_ma;
+    uint16_t iterm_ma;
+    uint16_t cv_mv;
+} muse_pmu_charger_t;
+esp_err_t muse_pmu_config_charger(const muse_pmu_charger_t *cfg);
+
 /* Charge dark: attaches the PMU on bus if muse_pmu_init() hasn't (it
  * then reuses it), logs what turned the board on and off the first time, and
  * reads USB, the battery and whether USB or the PWR key turned it on. For a

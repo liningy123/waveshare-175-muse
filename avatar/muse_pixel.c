@@ -773,7 +773,7 @@ typedef enum {
 
 /* v61 dizzy eye (ning: clear rings, not a blob): a true
  * Archimedean spiral (r grows linearly with angle), both eyes
- * turning the same slow way, same phase. Fewer turns and a wider
+ * turning the same way, same phase. Fewer turns and a wider
  * pitch than v55 (1.34 turns, 2.10-cell turn spacing against the
  * 1-cell line: a full clear cell of face between rings, where
  * v55's 1.61-cell spacing left 0.6 and adjacent turns merged
@@ -781,11 +781,12 @@ typedef enum {
  * 466 panel) against 5.2 -- so the 1-cell stroke reads thick
  * with the gap intact. Host-rendered at four phases: rings stay
  * separate at every phase. Denser sampling (0.10 rad) keeps the
- * outer ring unbroken. */
-static void draw_dizzy_eye(float ex, float ey, float t, float dir, float scale)
+ * outer ring unbroken.
+ * 1.29: the caller passes the phase, not the clock -- the 4 s
+ * timeline spins the spirals up while the sway accelerates, then
+ * lets them coast slow while sitting dazed. */
+static void draw_dizzy_eye(float ex, float ey, float phase, float scale)
 {
-    (void)dir;   /* both eyes same direction, same phase */
-    float phase = t * 1.1f;   /* 63 deg/s: a slow turn, visible in the 2.8 s show */
     for (float a = 0; a < 8.4f; a += 0.10f) {
         float r = (0.60f + a * 0.334f) * scale;
         px(iround(ex + cosf(phase + a) * r),
@@ -848,6 +849,8 @@ typedef enum {
     MOUTH_GRIN,
     MOUTH_FLAT,
     MOUTH_WAVY,   /* v42: dizzy, queasy */
+    MOUTH_YAWN,   /* 1.29: sleepy / waking yawn, sized by open 0..1 */
+    MOUTH_LAUGH,  /* 1.30: tickle laugh, wide open, sized by open 0..1 */
 } mouth_t;
 
 static void draw_mouth(int x, int y, mouth_t m, float open)
@@ -897,7 +900,72 @@ static void draw_mouth(int x, int y, mouth_t m, float open)
         stamp(S, 3, x - 2, y, C_MOUTH, C_MOUTH);
         break;
     }
+    case MOUTH_LAUGH: {
+        /* 1.30: a wide laughing mouth, self-drawn: corners up, the
+         * tongue filling the base. open pulses with the laugh, so it
+         * swaps between the big and small stamp rather than scaling. */
+        if (open > 0.45f) {
+            static const char *const S[] = { "#.....#", ".#####.", ".#ooo#.", "..###.." };
+            stamp(S, 4, x - 3, y - 1, C_MOUTH, C_TONGUE);
+        } else {
+            static const char *const S[] = { "#...#", ".###.", ".#o#." };
+            stamp(S, 3, x - 2, y, C_MOUTH, C_TONGUE);
+        }
+        break;
     }
+    case MOUTH_YAWN: {
+        /* 1.29: a round yawn that grows with open (0..1): a small
+         * "o" swelling to a tall oval with the tongue at its base.
+         * Grows up as well as down from the mouth line so the base
+         * stays inside the face panel. */
+        float o = clampf(open, 0, 1);
+        int h = 2 + iround(o * 3.0f);          /* 2..5 cells tall */
+        int w = o > 0.55f ? 5 : 4;
+        int y0 = y - (h - 2);
+        for (int j = 0; j < h; j++) {
+            int inset = (j == 0 || j == h - 1) ? 1 : 0;
+            for (int i = inset; i < w - inset; i++) {
+                bool tongue = h >= 4 && j == h - 2 && i > inset && i < w - inset - 1;
+                px(x - w / 2 + i, y0 + j, tongue ? C_TONGUE : C_MOUTH);
+            }
+        }
+        break;
+    }
+    }
+}
+
+/* 1.29 sleepy: a "Z" drifting up from the head, growing as it rises.
+ * size 0/1/2 = 3/4/5 cells; strength 0..1 fades it through the
+ * dither so it dissolves instead of popping. Self-drawn pixels. */
+static void draw_zzz(int x, int y, int size, float strength)
+{
+    static const char *const Z3[] = { "###", ".#.", "###" };
+    static const char *const Z4[] = { "####", "..#.", ".#..", "####" };
+    static const char *const Z5[] = { "#####", "...#.", "..#..", ".#...", "#####" };
+    const char *const *rows = size <= 0 ? Z3 : size == 1 ? Z4 : Z5;
+    int n = size <= 0 ? 3 : size == 1 ? 4 : 5;
+    for (int r = 0; r < n; r++) {
+        for (int c = 0; c < n; c++) {
+            if (rows[r][c] == '#' && bayer(x + c, y + r) < strength) {
+                px(x + c, y + r, C_G1);
+            }
+        }
+    }
+}
+
+/* 1.29 timeline helpers: seg is a clamped ramp between two times on
+ * a performance timeline, ss its smoothstep, bump a rise-and-fall. */
+static float __attribute__((noinline, optimize("Os"))) seg(float t, float a, float b)
+{
+    return clampf((t - a) / (b - a), 0, 1);
+}
+static float __attribute__((noinline, optimize("Os"))) ss(float x)
+{
+    return x * x * (3.0f - 2.0f * x);
+}
+static float __attribute__((noinline, optimize("Os"))) bump(float t, float a, float b, float c, float d)
+{
+    return ss(seg(t, a, b)) * (1.0f - ss(seg(t, c, d)));
 }
 
 static void draw_sparkle(int x, int y, float twinkle, bool front)
@@ -1076,6 +1144,348 @@ void muse_pixel_scale(uint16_t *dst, int stride_px, int x0, int x1, int y0, int 
     }
 }
 
+
+/* 1.29 performances (dizzy / sleepy / waking), each fed as progress
+ * 0..1 (0 = not playing) and expanded to seconds on its own
+ * timeline. All poses are drawn from the character's own primitives
+ * -- no assets, nothing resident beyond this stack struct. The
+ * timeline math lives in small Os helpers so the hot render path
+ * stays O2 and the flash cost stays low (XIP headroom is tight). */
+typedef struct {
+    float dz_t, wk_t, sl_t;      /* seconds on each timeline, -1 = off */
+    float dizzy, sit, pop, startle;
+    float sway_ph, eye_ph, star_ph, eye_grow;
+    float sl_yawn, sl_droop, sl_nod, sl_out, wk_yawn, wk_stretch;
+    float tk, pant;      /* 1.30 tickle laugh / panting envelopes */
+    float bob_mul, bob_add, lean_add, squash_mul;
+    float width_k, height_k, sink, head_dx, head_dy;
+    float step, splay_add, toe, foot_dy;
+    float spk_mul, blush_mul, shadow_add;
+} expr_t;
+
+static void __attribute__((noinline, optimize("Os")))
+expr_params(const muse_pose_t *p, expr_t *e)
+{
+    memset(e, 0, sizeof(*e));
+    e->bob_mul = e->squash_mul = e->width_k = e->height_k = 1.0f;
+    e->spk_mul = e->blush_mul = 1.0f;
+    e->toe = 0.15f;
+    /* Dizzy wins over waking, waking over sleepy: the UI already
+     * keeps them apart, this only settles a same-frame overlap. */
+    e->dz_t = p->dizzy > 0 ? clampf(p->dizzy, 0, 1) * 4.0f : -1.0f;
+    e->wk_t = p->waking > 0 ? clampf(p->waking, 0, 1) * 1.5f : -1.0f;
+    e->sl_t = p->sleepy > 0 ? clampf(p->sleepy, 0, 1) * 4.0f : -1.0f;
+    if (e->dz_t >= 0) {
+        e->wk_t = e->sl_t = -1.0f;
+    } else if (e->wk_t >= 0) {
+        e->sl_t = -1.0f;
+    }
+    /* 1.30 tickle: dizzy wins outright; a laugh also holds sleepy and
+     * waking off (the hand is on the face, nobody is falling asleep). */
+    e->tk = e->dz_t >= 0 ? 0.0f : clampf(p->tickle, 0, 1);
+    e->pant = (e->dz_t >= 0 || e->tk > 0.0f) ? 0.0f : clampf(p->pant, 0, 1);
+    if (e->tk > 0.0f || e->pant > 0.0f) {
+        e->wk_t = e->sl_t = -1.0f;
+    }
+    if (e->dz_t >= 0) {
+        /* 0.00-0.45 startled lean-back, 0.35-1.70 spiral eyes +
+         * sway accelerating, 1.70-2.90 sitting down dazed,
+         * 2.90-3.45 head shake, 3.30-4.00 pop up and stand steady. */
+        float t = e->dz_t;
+        e->dizzy = ss(seg(t, 0.0f, 0.18f)) * (1.0f - ss(seg(t, 3.55f, 4.0f)));
+        e->startle = bump(t, 0.0f, 0.12f, 0.25f, 0.55f);
+        e->sit = ss(seg(t, 1.70f, 2.15f)) * (1.0f - ss(seg(t, 2.95f, 3.35f)));
+        e->pop = sinf(seg(t, 3.30f, 3.85f) * 3.1416f);
+        /* Sway phase with a ramping rate: omega grows 1.6 -> ~4.6
+         * rad/s across the spiral phase (the quadratic term), then
+         * decays back as the character sits (the saturating tail),
+         * so phase stays continuous. Eyes and stars share the shape
+         * at their own rates. One phase for the whole body (parts
+         * differ only in offset) -- mixed frequencies jitter (v55). */
+        float u = 0.0f;
+        if (t > 0.35f) {
+            float x = t - 0.35f;
+            u = x < 1.35f ? x : 1.35f + 0.35f * (1.0f - expf(-(x - 1.35f) / 0.35f));
+        }
+        e->sway_ph = 1.6f * t + 1.1f * u * u;
+        e->eye_ph = 1.1f * t + 0.9f * u * u;
+        e->star_ph = 1.4f * t + 0.7f * u * u;
+        e->eye_grow = (0.6f + 0.4f * ss(seg(t, 0.30f, 0.80f)))
+                    * (1.0f - 0.15f * e->sit)
+                    * (1.0f - 0.25f * ss(seg(t, 3.25f, 3.55f)));
+        float amp = (1.2f + 0.9f * ss(seg(t, 0.35f, 1.70f)))
+                  * (1.0f - 0.8f * e->sit) * e->dizzy;
+        e->bob_mul = 1.0f - 0.7f * e->dizzy;
+        e->lean_add = sinf(e->sway_ph) * amp - e->startle * 0.8f;
+        e->bob_add = cosf(e->sway_ph) * 0.25f * e->dizzy
+                   - e->startle * 0.7f - e->pop * 2.2f;
+        e->squash_mul = 1.0f + sinf(e->sway_ph + 0.9f) * 0.015f * e->dizzy;
+        /* Startled tall, sitting sunk and wide, popping stretched. */
+        e->width_k = (1.0f - 0.03f * e->startle) * (1.0f + 0.14f * e->sit)
+                   * (1.0f - 0.04f * e->pop);
+        e->height_k = (1.0f + 0.05f * e->startle) * (1.0f - 0.16f * e->sit)
+                    * (1.0f + 0.07f * e->pop);
+        e->sink = 2.6f * e->sit;
+        /* Head lags the sway, droops sitting, shakes to clear. */
+        e->head_dx = sinf(e->sway_ph - 0.7f) * 0.4f * e->dizzy * (1.0f - 0.7f * e->sit);
+        e->head_dy = cosf(e->sway_ph - 0.4f) * 0.25f * e->dizzy
+                   - e->startle * 1.6f + e->sit * 1.3f;
+        if (t > 2.90f && t < 3.45f) {
+            float env = bump(t, 2.90f, 3.02f, 3.25f, 3.45f);
+            e->head_dx += sinf((t - 2.90f) * 30.0f) * 1.7f * env;
+            e->head_dy += cosf((t - 2.90f) * 30.0f) * 0.3f * env;
+        }
+        e->step = sinf(e->sway_ph) * 0.3f * e->dizzy * (1.0f - e->sit);
+        e->splay_add = e->dizzy + 3.5f * e->sit;
+        e->toe = 0.15f + 0.25f * e->dizzy + 0.45f * e->sit;
+        e->foot_dy = 0.4f * e->sit - 1.2f * e->pop;
+        if (e->dizzy > 0.05f) e->spk_mul = 0.0f;   /* only the head stars */
+        e->blush_mul = 1.0f - 0.2f * e->dizzy;
+        e->shadow_add = 3.0f * e->sit - 2.0f * e->pop;
+    } else if (e->sl_t >= 0) {
+        /* 0.20-1.70 the big yawn, lids drooping from 0.80, nods at
+         * ~1.95 and ~2.95, Zzz from 1.60, eyes shut and head down
+         * into the dark at 3.60-4.00. */
+        float t = e->sl_t;
+        e->sl_yawn = bump(t, 0.20f, 0.85f, 1.10f, 1.70f);
+        e->sl_droop = ss(seg(t, 0.80f, 3.60f));
+        e->sl_nod = bump(t, 1.75f, 1.95f, 2.05f, 2.30f)
+                  + bump(t, 2.75f, 2.95f, 3.05f, 3.35f);
+        e->sl_out = ss(seg(t, 3.60f, 4.0f));
+        e->bob_mul = 1.0f - 0.65f * e->sl_droop;
+        e->lean_add = sinf(t * 1.1f) * 0.5f * e->sl_droop;
+        e->bob_add = e->sl_nod * 0.9f + e->sl_out * 0.6f;
+        e->width_k = 1.0f + 0.03f * e->sl_droop;
+        e->height_k = 1.0f - 0.05f * e->sl_droop - 0.03f * e->sl_out;
+        e->sink = 0.8f * e->sl_droop + 0.5f * e->sl_out;
+        e->head_dx = 0.4f * e->sl_droop;
+        e->head_dy = -e->sl_yawn + 1.5f * e->sl_nod + 1.2f * e->sl_out;
+        e->spk_mul = 1.0f - e->sl_droop;
+        e->blush_mul = 1.0f - 0.3f * e->sl_droop;
+    } else if (e->wk_t >= 0) {
+        /* 0.10-0.95 squinting yawn, 0.35-1.35 arms-up stretch,
+         * 1.05-1.50 blink awake. */
+        float t = e->wk_t;
+        e->wk_yawn = bump(t, 0.10f, 0.45f, 0.60f, 0.95f);
+        e->wk_stretch = ss(seg(t, 0.35f, 0.75f))
+                      * (1.0f - ss(seg(t, 1.00f, 1.35f)));
+        e->bob_mul = 1.0f - 0.5f * e->wk_stretch;
+        e->bob_add = -0.8f * e->wk_stretch;   /* up on tiptoe */
+        e->width_k = 1.0f - 0.05f * e->wk_stretch;
+        e->height_k = 1.0f + 0.08f * e->wk_stretch;
+        e->head_dy = -0.8f * e->wk_yawn - 1.2f * e->wk_stretch;
+    }
+    if (e->tk > 0.0f) {
+        /* Laughing: a fast side-to-side shake with a bounce on the
+         * same phase, squashing as it lands; the head lags the body.
+         * One phase for everything (mixed frequencies jitter, v55). */
+        float ph = p->t * 21.0f;
+        e->sway_ph = ph;   /* the arms pat on the laugh's phase */
+        e->bob_mul = 1.0f - 0.6f * e->tk;
+        e->lean_add += sinf(ph) * 1.5f * e->tk;
+        e->bob_add += -fabsf(sinf(ph * 0.5f)) * 1.4f * e->tk;
+        e->squash_mul *= 1.0f + sinf(ph + 1.0f) * 0.035f * e->tk;
+        e->width_k *= 1.0f + 0.03f * e->tk;
+        e->head_dx += sinf(ph - 0.7f) * 0.9f * e->tk;
+        e->head_dy += cosf(ph - 0.4f) * 0.4f * e->tk;
+        e->step = sinf(ph) * 0.35f * e->tk;
+        e->splay_add += 1.2f * e->tk;
+        e->blush_mul = 1.0f + 0.6f * e->tk;
+        e->spk_mul = 0.0f;   /* the tears are the foreground */
+    } else if (e->pant > 0.0f) {
+        /* Panting it out: slow heaves, head down a little, settling. */
+        float ph = p->t * 7.0f;
+        e->sway_ph = ph;   /* the panting mouth breathes on this phase */
+        e->bob_mul = 1.0f - 0.5f * e->pant;
+        e->bob_add += sinf(ph) * 0.55f * e->pant;
+        e->squash_mul *= 1.0f + sinf(ph + 0.8f) * 0.025f * e->pant;
+        e->sink += 0.5f * e->pant;
+        e->head_dy += 0.9f * e->pant + sinf(ph) * 0.3f * e->pant;
+        e->blush_mul = 1.0f + 0.3f * e->pant;
+    }
+}
+
+static void __attribute__((noinline, optimize("Os")))
+expr_arms(const expr_t *e, const avatar_t *j, float adx, float ay, float base,
+          limb_t arms[2])
+{
+    if (e->dz_t >= 0) {
+        /* Arm keyframes blended in sequence, finally by the
+         * envelope so nothing pops: flung up at the startle,
+         * drooped out for balance through the sway (v54: a
+         * windmill read as struggling, ning), planted on the
+         * ground either side while sitting, thrown up on the pop. */
+        for (int i = 0; i < 2; i++) {
+            float side = i ? 1.0f : -1.0f;
+            limb_t tgt = { j->cx + side * (adx + 0.5f),
+                           ay + 2.0f + cosf(e->sway_ph + side * 1.57f) * 0.7f,
+                           side * (0.5f + sinf(e->sway_ph + side * 1.57f) * 0.12f) };
+            limb_t up = { j->cx + side * (adx + 1.5f), j->cy - 6.0f, side * 2.2f };
+            limb_t plant = { j->cx + side * (adx + 1.2f), base - 3.6f, side * 0.5f };
+            float w_up = e->startle > e->pop ? e->startle : e->pop;
+            tgt.x += (up.x - tgt.x) * w_up;
+            tgt.y += (up.y - tgt.y) * w_up;
+            tgt.angle += (up.angle - tgt.angle) * w_up;
+            tgt.x += (plant.x - tgt.x) * e->sit;
+            tgt.y += (plant.y - tgt.y) * e->sit;
+            tgt.angle += (plant.angle - tgt.angle) * e->sit;
+            arms[i].x += (tgt.x - arms[i].x) * e->dizzy;
+            arms[i].y += (tgt.y - arms[i].y) * e->dizzy;
+            arms[i].angle += (tgt.angle - arms[i].angle) * e->dizzy;
+        }
+    } else if (e->sl_t >= 0) {
+        /* Arms droop heavier as the lids fall. */
+        for (int i = 0; i < 2; i++) {
+            float side = i ? 1.0f : -1.0f;
+            limb_t tgt = { j->cx + side * (adx - 0.5f),
+                           ay + 2.5f * e->sl_droop + e->sl_nod * 0.6f,
+                           side * (0.3f - 0.14f * e->sl_droop) };
+            arms[i].x += (tgt.x - arms[i].x) * e->sl_droop;
+            arms[i].y += (tgt.y - arms[i].y) * e->sl_droop;
+            arms[i].angle += (tgt.angle - arms[i].angle) * e->sl_droop;
+        }
+    } else if (e->tk > 0.0f) {
+        /* Paws clutching the belly, patting in turn with the shake. */
+        for (int i = 0; i < 2; i++) {
+            float side = i ? 1.0f : -1.0f;
+            limb_t tgt = { j->cx + side * 5.0f,
+                           ay + 3.0f + sinf(e->sway_ph + side * 1.57f) * 0.9f,
+                           -side * 1.25f };
+            arms[i].x += (tgt.x - arms[i].x) * e->tk;
+            arms[i].y += (tgt.y - arms[i].y) * e->tk;
+            arms[i].angle += (tgt.angle - arms[i].angle) * e->tk;
+        }
+    } else if (e->pant > 0.0f) {
+        /* Paws drooped, still heaving a little. */
+        for (int i = 0; i < 2; i++) {
+            float side = i ? 1.0f : -1.0f;
+            limb_t tgt = { j->cx + side * (adx - 0.5f), ay + 2.2f * e->pant,
+                           side * 0.2f };
+            arms[i].x += (tgt.x - arms[i].x) * e->pant;
+            arms[i].y += (tgt.y - arms[i].y) * e->pant;
+            arms[i].angle += (tgt.angle - arms[i].angle) * e->pant;
+        }
+    } else if (e->wk_t >= 0) {
+        /* Both arms straight up beside the head. */
+        for (int i = 0; i < 2; i++) {
+            float side = i ? 1.0f : -1.0f;
+            limb_t up = { j->cx + side * (adx + 0.5f), j->cy - 11.0f, side * 2.5f };
+            arms[i].x += (up.x - arms[i].x) * e->wk_stretch;
+            arms[i].y += (up.y - arms[i].y) * e->wk_stretch;
+            arms[i].angle += (up.angle - arms[i].angle) * e->wk_stretch;
+        }
+    }
+}
+
+/* Face for a performance; false when none is playing. */
+static bool __attribute__((noinline, optimize("Os")))
+expr_face(const expr_t *e, eye_style_t *style, mouth_t *mouth,
+          float *open, float *mouth_open)
+{
+    if (e->dz_t >= 0) {
+        /* Wide startled eyes, spirals from 0.30 s until the head
+         * shake clears them at 3.55 s, then a relieved grin. */
+        if (e->dz_t < 0.30f) {
+            *style = EYES_WIDE;
+            *mouth = MOUTH_O;
+        } else if (e->dz_t < 3.55f) {
+            *style = EYES_DIZZY;
+            *mouth = e->dz_t > 2.90f ? MOUTH_FLAT : MOUTH_WAVY;
+        } else {
+            *style = EYES_NORMAL;
+            *mouth = MOUTH_GRIN;
+            *open = 1.0f;
+        }
+    } else if (e->sl_t >= 0) {
+        /* Lids droop, squeeze over the yawn and each nod, close
+         * fully into the dark. */
+        *style = EYES_NORMAL;
+        *open = (1.0f - 0.72f * e->sl_droop) * (1.0f - 0.85f * e->sl_yawn)
+              * (1.0f - 0.6f * clampf(e->sl_nod, 0, 1)) * (1.0f - e->sl_out);
+        if (e->sl_yawn > 0.08f) {
+            *mouth = MOUTH_YAWN;
+            *mouth_open = e->sl_yawn;
+        } else {
+            *mouth = e->sl_out > 0.5f ? MOUTH_SMILE : MOUTH_FLAT;
+        }
+    } else if (e->tk > 0.0f) {
+        /* Squeezed-shut happy eyes and the wide laughing mouth,
+         * pulsing open and shut on the shake's phase. */
+        *style = EYES_HAPPY;
+        *mouth = MOUTH_LAUGH;
+        *mouth_open = 0.55f + 0.45f * sinf(e->sway_ph);
+    } else if (e->pant > 0.0f) {
+        /* Half-lidded, a small o mouth pulsing with each breath. */
+        *style = EYES_NORMAL;
+        *open = 1.0f - 0.55f * e->pant;
+        *mouth = MOUTH_YAWN;
+        *mouth_open = (0.22f + 0.18f * sinf(e->sway_ph)) * e->pant;
+    } else if (e->wk_t >= 0) {
+        /* Squint through the yawn and stretch, open with one blink
+         * at ~1.25 s and a grin to finish. */
+        *style = EYES_NORMAL;
+        float awake = ss(seg(e->wk_t, 0.95f, 1.20f));
+        *open = (0.18f + 0.82f * awake)
+              * (1.0f - 0.9f * bump(e->wk_t, 1.18f, 1.26f, 1.30f, 1.42f))
+              * (1.0f - 0.7f * e->wk_yawn);
+        if (e->wk_yawn > 0.08f) {
+            *mouth = MOUTH_YAWN;
+            *mouth_open = e->wk_yawn * 0.85f;
+        } else {
+            *mouth = e->wk_t > 1.05f ? MOUTH_GRIN : MOUTH_SMILE;
+        }
+    } else {
+        return false;
+    }
+    return true;
+}
+
+/* Head stars (dizzy) and rising Zzz (sleepy). */
+static void __attribute__((noinline, optimize("Os")))
+expr_fg(const expr_t *e, const avatar_t *j, float top)
+{
+    if (e->dizzy > 0.05f) {
+        /* Three stars orbiting the head, in the grid so they turn
+         * with the character; the orbit speeds up with the sway
+         * and coasts while sitting. */
+        for (int i = 0; i < 3; i++) {
+            float a = e->star_ph + i * TAU / 3.0f;   /* same way as eyes */
+            int sx = iround(j->cx + cosf(a) * 13.5f);
+            int sy = iround(top + 1.5f + sinf(a) * 3.0f);
+            float tw = 0.55f + 0.35f * sinf(e->dz_t * 3.0f + i * 2.1f);
+            draw_sparkle(sx, sy, tw * e->dizzy + 0.15f, sinf(a) > 0);
+        }
+    }
+    if (e->tk > 0.05f) {
+        /* Tears of laughter flying from the eye corners, self-drawn:
+         * each side cycles out and up, dissolving as it goes. */
+        for (int i = 0; i < 2; i++) {
+            float side = i ? 1.0f : -1.0f;
+            float ph = fracf(e->sway_ph * 0.16f + i * 0.5f);
+            int tx = iround(j->cx + side * (10.0f + ph * 6.0f));
+            int ty = iround(top + 12.0f - ph * 5.0f);
+            if (ph < 0.85f) {
+                px(tx, ty, C_G1);
+                px(tx, ty + 1, C_G1);
+                px(tx + (int)side, ty + 1, C_G2);
+                px(tx + (int)side, ty + 2, C_G2);
+            }
+        }
+    }
+    if (e->sl_t > 1.60f) {
+        /* Zzz rising from the head's right, growing and dissolving
+         * as they climb; the last is still rising into the dark. */
+        for (int i = 0; i < 3; i++) {
+            float ph = fracf((e->sl_t - 1.60f) / 1.7f + i / 3.0f);
+            int zx = iround(j->cx + 13.0f + ph * 5.0f);
+            int zy = iround(top + 4.0f - ph * 10.0f);
+            float strength = 0.3f + 0.7f * ss(seg(ph, 0.0f, 0.15f))
+                                 * (1.0f - ss(seg(ph, 0.75f, 1.0f)));
+            draw_zzz(zx, zy, ph < 0.35f ? 0 : ph < 0.7f ? 1 : 2, strength);
+        }
+    }
+}
+
 void muse_pixel_render(const muse_pose_t *p)
 {
     static muse_speaking_t speech;
@@ -1090,8 +1500,12 @@ void muse_pixel_render(const muse_pose_t *p)
     muse_mode_t mode = p->mode;
     /* Powering down: the avatar waves, then nods off as the glow fades. */
     float fade = mode == MUSE_MODE_OFF ? clampf(1.0f - p->mode_t / 1.3f, 0, 1) : 1.0f;
-    float dizzy = clampf(p->dizzy, 0, 1);   /* v42 shake-to-dizzy envelope */
-    float happy = p->happy * (1.0f - dizzy);
+    expr_t e;
+    expr_params(p, &e);
+    float wk_t = e.wk_t, sl_t = e.sl_t;
+    float dizzy = e.dizzy;
+    float happy = p->happy * (1.0f - dizzy)
+                * (sl_t >= 0 || wk_t >= 0 || e.tk > 0.0f || e.pant > 0.0f ? 0.0f : 1.0f);
     float level = p->level;
     float t = p->t;
     bool working = mode == MUSE_MODE_THINKING && p->working > 0.5f;
@@ -1131,15 +1545,8 @@ void muse_pixel_render(const muse_pose_t *p)
     if (happy > 0) {
         hop = fabsf(sinf(t * 9.0f)) * 3.0f * happy;
     }
-    if (dizzy > 0) {
-        /* v54: dazed, not struggling -- a slow gentle sway and a
-         * small bob, amplitudes roughly halved from v42/v43. */
-        /* v55: one slow frequency for the whole body (parts differ
-         * only in phase) -- mixed frequencies read as jitter. */
-        bob *= 1.0f - 0.7f * dizzy;
-        lean += sinf(t * 1.6f) * 1.2f * dizzy;
-        bob += cosf(t * 1.6f) * 0.25f * dizzy;
-    }
+    bob = bob * e.bob_mul + e.bob_add;
+    lean += e.lean_add;
 
     /* Boot: the avatar pops up from a squash, then opens their eyes. */
     float boot = mode == MUSE_MODE_BOOT ? clampf(p->mode_t / 1.4f, 0, 1) : 1.0f;
@@ -1147,24 +1554,18 @@ void muse_pixel_render(const muse_pose_t *p)
     float squash = 1.0f - (1.0f - pop) * 0.35f + sinf(pop * 3.1416f) * 0.06f;
 
     float breathe = sinf(t * breathe_rate + 1.0f) * 0.03f;
-    if (dizzy > 0) {
-        /* Squash-and-stretch wobble, out of phase with the sway. */
-        squash *= 1.0f + sinf(t * 1.6f + 0.9f) * 0.015f * dizzy;
-    }
+    squash *= e.squash_mul;
     avatar_t j;
-    j.a = 16.0f * (1 + breathe) * (2.0f - squash) + level * 0.8f;
-    j.b = 23.0f * (1 - breathe) * squash;
+    j.a = (16.0f * (1 + breathe) * (2.0f - squash) + level * 0.8f) * e.width_k;
+    j.b = 23.0f * (1 - breathe) * squash * e.height_k;
     j.cx = 32.0f + lean;
-    j.cy = 56.5f - j.b + bob * 0.5f - hop;   /* feet stay near the ground */
+    j.cy = 56.5f - j.b + bob * 0.5f - hop + e.sink;   /* feet stay near the ground */
     j.fa = j.a * 0.66f;
-    j.fb = 7.4f * squash;
+    j.fb = 7.4f * squash * e.height_k;
     j.fx = j.cx + lean * 0.3f;
     j.fy = j.cy - j.b * 0.30f + bob * 0.3f;
-    if (dizzy > 0) {
-        /* The head lags and rolls against the body sway. */
-        j.fx += sinf(t * 1.6f - 0.7f) * 0.4f * dizzy;
-        j.fy += cosf(t * 1.6f - 0.4f) * 0.25f * dizzy;
-    }
+    j.fx += e.head_dx;
+    j.fy += e.head_dy;
     if (mode == MUSE_MODE_SPEAKING) j.fy += speech.nod * .8f;
 
     /* ---- background layers ---- */
@@ -1177,25 +1578,21 @@ void muse_pixel_render(const muse_pose_t *p)
     } else if (mode == MUSE_MODE_SPEAKING) {
         draw_rings(j.cx, j.fy + 2, t, level, 0.6f);
     }
-    draw_shadow(j.cx, 58.5f, 13.0f - hop * 0.8f);
+    draw_shadow(j.cx, 58.5f, 13.0f - hop * 0.8f + e.shadow_add);
 
     float spk_speed = working ? 1.8f : mode == MUSE_MODE_THINKING ? 2.8f : mode == MUSE_MODE_LISTENING ? 1.2f
                     : mode == MUSE_MODE_SPEAKING ? 1.5f : 0.6f;
     int spk_count = mode == MUSE_MODE_BOOT ? (int)(boot * 6) : working ? 3 : (int)(6 * fade);
-    if (dizzy > 0.05f) spk_count = 0;   /* v55: only the head stars */
+    if (e.spk_mul < 1.0f) spk_count = (int)(spk_count * e.spk_mul);
     draw_sparkles(p, j.cx, j.cy, false, spk_speed, spk_count);
 
     /* ---- limbs ---- */
     float base = j.cy + j.b;
     limb_t feet[2];
-    float step = 0;   /* planted feet keep the hands and face easy to follow */
-    if (dizzy > 0) {
-        /* Staggering: feet lift in turn and splay for balance. */
-        step = sinf(t * 1.6f) * 0.3f * dizzy;
-    }
-    float splay = 7.0f + dizzy * 1.0f;
-    feet[0] = (limb_t){ j.cx - splay, base - 0.5f + (happy > 0 ? hop * 0.3f : step), -0.15f - dizzy * 0.25f };
-    feet[1] = (limb_t){ j.cx + splay, base - 0.5f + (happy > 0 ? hop * 0.3f : -step), 0.15f + dizzy * 0.25f };
+    float splay = 7.0f + e.splay_add;
+    float foot_y = base - 0.5f + e.foot_dy;
+    feet[0] = (limb_t){ j.cx - splay, foot_y + (happy > 0 ? hop * 0.3f : e.step), -e.toe };
+    feet[1] = (limb_t){ j.cx + splay, foot_y + (happy > 0 ? hop * 0.3f : -e.step), e.toe };
 
     limb_t arms[2];
     float adx = j.a + 0.3f;
@@ -1248,20 +1645,7 @@ void muse_pixel_render(const muse_pose_t *p)
         break;
     }
     }
-    if (dizzy > 0) {
-        /* v54: arms droop out for balance, slow opposite sway,
-         * blended in by the envelope so they never pop. The old
-         * windmill read as struggling (ning). */
-        for (int i = 0; i < 2; i++) {
-            float side = i ? 1.0f : -1.0f;
-            limb_t flail = { j.cx + side * (adx + 0.5f),
-                             ay + 2.0f + cosf(t * 1.6f + side * 1.57f) * 0.7f,
-                             side * (0.5f + sinf(t * 1.6f + side * 1.57f) * 0.12f) };
-            arms[i].x += (flail.x - arms[i].x) * dizzy;
-            arms[i].y += (flail.y - arms[i].y) * dizzy;
-            arms[i].angle += (flail.angle - arms[i].angle) * dizzy;
-        }
-    }
+    expr_arms(&e, &j, adx, ay, base, arms);
     /* Blend from the last visible hand positions when entering or leaving
      * speaking, including a cut-off short reply. Other states retain their poses. */
     static limb_t previous_arms[2], from_arms[2];
@@ -1338,21 +1722,14 @@ void muse_pixel_render(const muse_pose_t *p)
         style = EYES_HAPPY;
         mouth = MOUTH_GRIN;
     }
-    if (dizzy > 0.15f) {
-        style = EYES_DIZZY;
-        if (dizzy > 0.35f) {
-            mouth = MOUTH_WAVY;
-            mouth_open = fracf(t * 0.9f);   /* the wave's slow ripple phase */
-        }
-    }
+    expr_face(&e, &style, &mouth, &open, &mouth_open);
 
     float gaze_x = s_eyes.gx;
     if (mode == MUSE_MODE_SPEAKING) gaze_x = clampf(gaze_x + speech.gaze, -1, 1);
+    if (sl_t >= 0 || wk_t >= 0 || e.tk > 0.0f || e.pant > 0.0f) gaze_x = 0.0f;
     if (style == EYES_DIZZY) {
-        /* The spirals grow in with the envelope, never pop. */
-        float grow = 0.6f + 0.4f * clampf((dizzy - 0.15f) / 0.55f, 0, 1);
-        draw_dizzy_eye(j.fx - eye_dx, eye_y, t, 1.0f, grow);
-        draw_dizzy_eye(j.fx + eye_dx, eye_y, t, 1.0f, grow);
+        draw_dizzy_eye(j.fx - eye_dx, eye_y, e.eye_ph, e.eye_grow);
+        draw_dizzy_eye(j.fx + eye_dx, eye_y, e.eye_ph, e.eye_grow);
     } else {
         draw_eye(j.fx - eye_dx, eye_y, open, style, gaze_x, s_eyes.gy);
         draw_eye(j.fx + eye_dx, eye_y, open, style, gaze_x, s_eyes.gy);
@@ -1364,6 +1741,18 @@ void muse_pixel_render(const muse_pose_t *p)
         /* Soft raised arcs, not a worried slant (v43). */
         px(bl - 1, by, C_BROW); px(bl, by - 1, C_BROW); px(bl + 1, by, C_BROW);
         px(br - 1, by, C_BROW); px(br, by - 1, C_BROW); px(br + 1, by, C_BROW);
+    } else if (sl_t >= 0) {
+        /* Heavy lids: brows sagging down toward the outside. */
+        int sag = iround(e.sl_droop);
+        px(bl - 1, by + sag, C_BROW); px(bl, by, C_BROW);
+        px(br, by, C_BROW); px(br + 1, by + sag, C_BROW);
+    } else if (e.tk > 0.3f) {
+        /* Brows up with the laugh. */
+        px(bl - 1, by - 1, C_BROW); px(bl, by - 1, C_BROW);
+        px(br - 1, by - 1, C_BROW); px(br, by - 1, C_BROW);
+    } else if (wk_t >= 0 && e.wk_stretch > 0.3f) {
+        px(bl - 1, by - 1, C_BROW); px(bl, by - 1, C_BROW);
+        px(br - 1, by - 1, C_BROW); px(br, by - 1, C_BROW);
     } else if (working) {
         /* Busy, not puzzled: brows up a touch. */
         px(bl - 1, by - 1, C_BROW); px(bl, by - 1, C_BROW);
@@ -1381,7 +1770,7 @@ void muse_pixel_render(const muse_pose_t *p)
     }
 
     float blush = (0.55f + happy * 0.45f + (mode == MUSE_MODE_SPEAKING ? 0.15f : 0.0f))
-                  * (1.0f - 0.2f * dizzy);   /* a little pale, still cute */
+                  * e.blush_mul;   /* a little pale, still cute */
     /* v61: the bigger dizzy spiral reaches the blush's old spot;
      * while dizzy the blush sits a cell lower and further out so
      * it never paints over the rings. */
@@ -1408,17 +1797,7 @@ void muse_pixel_render(const muse_pose_t *p)
     if (happy > 0) {
         draw_hearts(j.cx, top + 1, t, happy);
     }
-    if (dizzy > 0.05f) {
-        /* Three stars orbiting the head, in the grid so they turn
-         * with the character and scale with it. */
-        for (int i = 0; i < 3; i++) {
-            float a = t * 1.4f + i * TAU / 3.0f;   /* same way as eyes */
-            int sx = iround(j.cx + cosf(a) * 13.5f);
-            int sy = iround(top + 1.5f + sinf(a) * 3.0f);
-            float tw = 0.55f + 0.35f * sinf(t * 3.0f + i * 2.1f);
-            draw_sparkle(sx, sy, tw * dizzy + 0.15f, sinf(a) > 0);
-        }
-    }
+    expr_fg(&e, &j, top);
     if (mode == MUSE_MODE_ERROR) {
         draw_alert(iround(j.cx + 18), iround(top - 1));
     }

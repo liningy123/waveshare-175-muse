@@ -42,6 +42,7 @@ bool muse_ui_present_whole_frame(void);
 /* Settings pull/push slide (drag or snap) is moving: freeze the
  * scene, lock the present gear, cheapen rotate fill. Any task. */
 bool muse_ui_settings_sliding(void);
+bool muse_ui_settings_close_drag(void);
 
 /* From any task: the brightness a running app asks for, 1 to 100, or 0 for
  * the person's own setting again. */
@@ -129,6 +130,25 @@ void muse_ui_image_hide_after(int ms);
  * and every control work as on the plain face.
  */
 void muse_ui_face_bg_set(uint16_t *px);
+#if CONFIG_MUSE_PLUSH175
+/* Test 1.0 plush home (muse_plush175.c): like muse_ui_face_bg_set but
+ * the buffer stays the caller's -- muse_ui never frees it, and the
+ * caller keeps decoding new frames into its lower region, raising
+ * muse_ui_face_bg_dirty() after each. The frame tick invalidates just
+ * that region (and only while the picture is actually up). */
+void muse_ui_face_bg_borrowed_set(uint16_t *px);
+void muse_ui_face_bg_dirty(void);
+/* 1.0.6: repaint only the changed part of the plush frame
+ * (frame-relative coords, inclusive). */
+void muse_ui_face_bg_dirty_rect(int x1, int y1, int x2, int y2);
+/* 1.0.7: the last handed-over frame has been rendered (or dropped
+ * while covered); the decoder must wait for this before writing
+ * the borrowed buffer again, or the character tears in calls. */
+bool muse_ui_face_bg_presented(void);
+/* The borrowed picture is on show now (face tile up, no reply page
+ * over it, screen lit): the decoder pauses while this is false. */
+bool muse_ui_face_bg_showing(void);
+#endif
 /* The avatar's plain picture (the JPEG decoded at the panel's size: no Size,
  * no scrim), handed over like muse_ui_face_bg_set's (takes px, NULL for none;
  * any task). The calling screen shows it at 40 % behind
@@ -143,9 +163,11 @@ void muse_ui_camera_hint(bool visible);
 #if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_BAMBU175
 /* Notification overlay card (wg1200.notify / display.notify), callable from any task.
  * Wakes the screen, shows title + wrapped message + "Tap to dismiss" footer,
- * and auto-dismisses after duration_s seconds (0 = stay until tapped).
- * On the round screen it chirps every 2.5 s for as long as the card is
- * up (quiet while read aloud or in a call); a tap stops both. */
+ * and auto-dismisses after duration_s seconds (0 = Always, stay
+ * until tapped). On the round screen it chirps every 2.5 s for as
+ * long as the card is up -- 60 s at most for an Always card, which
+ * then stays up in silence (quiet while read aloud or in a call);
+ * a tap stops both. */
 bool muse_ui_notify_show(const char *title, const char *message, int duration_s);
 void muse_ui_notify_hide(void);
 #endif
@@ -154,23 +176,28 @@ void muse_ui_notify_hide(void);
 bool muse_ui_clock175_enabled(void);
 void muse_ui_clock175_set_enabled(bool on);
 bool muse_ui_clock175_showing(void);
-int muse_ui_clock175_style(void);   /* 0 minimal, 2 dot-matrix */
+int muse_ui_clock175_style(void);   /* 0 B1 sundial, 1 B2 obsidian */
 void muse_ui_clock175_set_style(int style);
 bool muse_ui_clock175_plugged_always(void);
 void muse_ui_clock175_set_plugged_always(bool on);
-/* 1.19: battery true-dark double-tap wake, default off. On keeps
- * touch scanning (and LVGL/CPU up) while dark: standby is much
- * shorter, which the Settings note says out loud. */
-bool muse_ui_clock175_battery_double_tap(void);
-void muse_ui_clock175_set_battery_double_tap(bool on);
+/* 1.35: true inside the Display > Night sleep window (local time known
+ * and the schedule enabled): the screen-off clock stays hidden and Wi-Fi
+ * may nap on battery. */
+bool muse_ui_night_sleep_active(void);
+/* 1.29: no battery true-dark double-tap switch (removed with its NVS
+ * item); on battery the low-power pause is forced. Double-tap wake
+ * remains plugged in and on the lit screen-off clock face. */
 void muse_ui_clock175_preview(void);
+void muse_ui_clock175_fest_preview(void);  /* 1.28 manual festival preview */
 /* 1.16 foreground-memory release for local TTS: any task asks, the
- * LVGL frame tick frees the full-screen picture buffer and drops
- * image-cache entries between draws. Request returns false when
- * nothing is resident (no wait needed); poll done() with a
- * timeout, then speak either way. */
+ * LVGL frame tick frees the weather icon buffer, drops image-cache
+ * entries and unmaps the watch175 assets between draws. Request
+ * returns false when nothing is resident (no wait needed); poll
+ * done() with a timeout, then speak either way. */
 bool muse_ui_clock175_release_request(void);
 bool muse_ui_clock175_release_done(void);
+/* 1.0.2: request + bounded wait (session connect / call alloc). */
+void muse_ui_foreground_release_wait(int timeout_ms);
 #endif
 
 /* Bench testing, from any task: streams the screen over USB serial. */

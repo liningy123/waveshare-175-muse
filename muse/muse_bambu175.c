@@ -45,7 +45,7 @@
 static const char *TAG = "bambu175";
 
 #define NVS_NS "bambu175"
-#define DEFAULT_HOST "192.168.1.100:8123"  /* placeholder: set your HA host in Settings / bambu.txt */
+#define DEFAULT_HOST "192.168.1.100:8123"
 #define POLL_S 15
 /* v13: when HA is unreachable the poll interval backs off 15 -> 30 ->
  * 60 s (cap; ning: 5 min would feel dead, 1 min is enough). Any

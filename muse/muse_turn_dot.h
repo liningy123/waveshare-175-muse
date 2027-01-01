@@ -63,6 +63,7 @@ void muse_turn_dot_init(int width, int height, bool round, int corner_px);
 /* Hold still at full size (e-paper: a breathing dot would refresh the panel
  * a dozen times a second). */
 void muse_turn_dot_set_static(bool still);
+void muse_turn_dot_set_cy(float cy);   /* 1.0.13: plush status-row centre */
 
 /* What a mode shows: thinking or responding, else off (listening is the
  * ring; idle, error, boot and off show nothing). */

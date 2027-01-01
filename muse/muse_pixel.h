@@ -40,11 +40,33 @@ typedef struct {
     float happy;     /* 0..1 pet reaction */
     float working;   /* 0 or 1 in THINKING: a call's Muse is busy on work it was asked
                       * for, nothing playing. A renderer that ignores it shows THINKING. */
-    float dizzy;     /* 0..1 shake-to-dizzy envelope (v42, Waveshare 1.75): the whole
-                      * character goes dizzy -- spiral eyes in place of the bead eyes,
-                      * swaying/squashing body, flailing arms, staggering feet, wavy
-                      * mouth, stars orbiting the head. A renderer that ignores it
-                      * shows the normal pose. */
+    float dizzy;     /* 0 = not dizzy; else progress (0..1) through the 4 s
+                      * shake-to-dizzy timeline (1.29, Waveshare 1.75): startled
+                      * lean-back, spiral eyes with an accelerating sway, sitting
+                      * down dazed (sunk, wider, feet splayed, hands planted),
+                      * a head shake, then a pop back up to standing. The
+                      * renderer derives its own attack/release envelope from
+                      * the progress. A renderer that ignores it shows the
+                      * normal pose. */
+    float sleepy;    /* 0 = not sleepy; else progress (0..1) through the 4 s
+                      * pre-sleep timeline (1.29): a yawn, drooping lids, two
+                      * sleepy nods and rising Zzz, eyes shut by the end as the
+                      * panel goes dark. Any interaction cancels it (the UI
+                      * stops feeding it), so it never needs a release tail. */
+    float waking;    /* 0 = not waking; else progress (0..1) through the 1.5 s
+                      * wake-up timeline (1.29): squinting yawn, both arms up
+                      * in a stretch, then a blink awake. Fed only on a
+                      * user-initiated wake, never on a push wake. */
+    float tickle;    /* 0..1 laugh envelope (1.30): a rub or four taps on the
+                      * face set Muse laughing -- squeezed-shut happy eyes, a
+                      * wide open laughing mouth, a shaking body, paws
+                      * clutching its belly, tears flying. The UI holds the
+                      * envelope up while the hand keeps it going and lets
+                      * it fall when the hand stops; the loop's phase is
+                      * the renderer's own clock. */
+    float pant;      /* 0..1 recovery envelope after a tickle laugh (1.30):
+                      * heaving breaths, a small pulsing o mouth, drooped
+                      * paws, settling back to idle. Never with tickle. */
 } muse_pose_t;
 
 /* Accent colour of a mode (for the surrounding UI), as 0xRRGGBB. */

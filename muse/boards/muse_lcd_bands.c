@@ -1624,7 +1624,7 @@ static void present_plan(const band_t *b, bool whole, bool rot_on, bool rot_sett
          * 60 fps present; a class that cannot fit it honestly
          * presents at 30/20 fps. Even past gear 3 the frame
          * presents whole -- late pieces are counted, not cut. */
-        /* 1.24 (first big-digit face tore while turning):
+        /* 1.24 (ning: first big-digit face tore while turning):
          * rotating presents never take gear 1 (wire+fill cannot
          * hold 16.8ms on high-contrast digits), fit margin is
          * 2.5ms not 0.3ms, and gear 4 (15fps whole clear frames)

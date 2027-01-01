@@ -479,7 +479,26 @@ menu "Muse"
             accel fusion), fixed 90/180 modes, and a shake-to-dizzy
             avatar reaction. Settings switch + mode; sampling stops
             while the screen is asleep. Local addition (v41); enable in
-            the board overlay (sdkconfig.muse-waveshare-s3-175).
+            the ning-local overlay.
+
+    config MUSE_PLUSH175
+        bool "Plush whole-character home animation (Waveshare 1.75, test 1.0)"
+        depends on MUSE_BOARD_WAVESHARE_S3_175 && MUSE_BAMBU175
+        default n
+        help
+            The home face is a 60-frame 316x264 JPEG animation packed
+            raw into the files partition (frames.bin at 0xD30000,
+            replacing the LittleFS avatar cache), mmap'd and decoded
+            by the ROM TJpgDec into the face_bg buffer's lower region
+            at 10 fps idle / 7 fps TTS / 3 fps call (1.0.3; smaller
+            4:2:0 frames, call pace cut for decode contention). Big
+            time/date
+            header at the preview's proportions, no round
+            speaker/key buttons, badge status icons, no progress
+            ring, and no pixel-theme fallback anywhere. Local addition
+            (test 1.0); enable in the ning-local overlay. Needs
+            CONFIG_LV_USE_TJPGD off (ROM decoder) and pairs with
+            CONFIG_MUSE_ROTATE175=n to fund the memory.
 
     config MUSE_LINGTTS175
         bool "Local TTS voice-note replies (Waveshare 1.75, LingTTS)"
@@ -489,7 +508,7 @@ menu "Muse"
             Speaks voice-note reply text on-device with the LingTTS
             0.5.0 community SDK (prebuilt engine, embedded Mandarin
             model). Needs the enlarged 8 MB app partition. Local
-            addition; enable in the board overlay (sdkconfig.muse-waveshare-s3-175).
+            addition; enable in the ning-local overlay.
 
     config MUSE_STICKY_SD
         bool "Mount the reTerminal Sticky's microSD card at /sdcard"
@@ -616,7 +635,6 @@ menu "Muse"
             GB2312 rather than every CJK Unified Ideograph, and no Hangul:
             rarer characters and Korean show as boxes. Takes about 910 KB of
             flash, against about 1.2 MB. E-paper boards draw Unifont only.
-
 
     config MUSE_LATIN_FONT
         bool "Show Vietnamese and other accented letters in captions"

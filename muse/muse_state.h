@@ -76,6 +76,15 @@ bool muse_state_own_turn(void);
 void muse_state_set_level(float level);
 float muse_state_level(void);
 
+/* 1.0.13 (ning): the microphone's own level, peak-held, separate
+ * from the shared level above (which carries the speaker while
+ * Muse talks and is zeroed in WORKING -- so his voice never moved
+ * the waveform). The voice task feeds every captured chunk; the
+ * getter decays the peak and reads 0 once the mic has been shut
+ * for 300 ms. */
+void muse_state_set_mic_level(float level);
+float muse_state_mic_level(void);
+
 /* Progress of the current phase (recording length or playback), 0..1. */
 void muse_state_set_progress(float progress);
 float muse_state_progress(void);

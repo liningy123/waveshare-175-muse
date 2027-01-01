@@ -1,17 +1,28 @@
-# Waveshare ESP32-S3-Touch-AMOLED-1.75 (16MB) partition table, dual-slot OTA.
-# ota_0 (0x580000) + ota_1 (0x500000): wireless update writes the idle
-# slot, verifies, switches boot slot; rollback stays armed, so an image
-# that never marks itself valid falls back to the previous slot.
-# LingTTS model/frontend live in their own data partitions (mmap'd by
-# the engine, NO_COPY) instead of the app image: on ESP32-S3 the
-# flash-mapped rodata window eats PSRAM heap capacity byte for byte.
-# watch175 is an optional data partition kept for layout compatibility
-# with existing devices (the open-source watch face needs no assets
-# and does not read it).
-# nvs/otadata/phy_init offsets match the upstream layout, so pairing
-# and settings in NVS survive reflashing the app. First flash of this
-# table over the single-slot (1.08) layout is by USB; later updates
-# can go over the air.
+# 1.11: OTA dual-slot. apps (2M, dead in 1.08: WASM not built) + files
+# (4M -> 1M, avatar cache peak ~336KiB) fund ota_1 5M @0x830000.
+# nvs/otadata/ota_0/lingtts/prod/mg_queue/watch175 offsets unchanged:
+# pairing/settings survive, lingtts/watch175 need no reflash. First
+# flash of this table is USB (4 files) + erase-region new files area.
+# Waveshare 1.75 (16MB) local table v31: LingTTS model/frontend moved OUT
+# of the app image into their own data partitions (engine mmaps them and
+# reads flash directly, NO_COPY). v30 embedded the 2.38MB model in the
+# app: on ESP32-S3 the flash-mapped rodata window eats PSRAM heap
+# capacity byte for byte (.ext_ram.dummy), so boot free PSRAM fell from
+# ~1.25MB (v29) to ~11KB and LVGL circle AA aborted on page swipes.
+# ota_0 shrinks 8M -> 5.5M (app is ~4.1MB without the model); the freed
+# space holds lingtts_model (1.83MB) + lingtts_fe (0.55MB) with headroom.
+# nvs/otadata/phy_init and everything from prod_data on are unchanged,
+# so token/pairing/settings in NVS survive. No OTA rollback slot (since
+# v30); rollback is USB-flashing the v29 four files (old table).
+# v43: watch175 (512KB at the flash tail) holds face-5 art, mmap'd only
+# while that face shows. Carved from mg_queue's tail (offset unchanged,
+# 1.8125M -> 1.3125M): the offline-clip queue reads its size from the
+# partition table; clips stored past the new end are dropped. Everything
+# else, incl. nvs, is byte-identical to v31-v42.
+# background + weather artwork (mmap'd only while the clock shows);
+# mg_queue shrinks 1.3125M -> 576KB (offset unchanged, clips past the
+# new end dropped). nvs/pairing/token/settings untouched.
+# Name,          Type, SubType, Offset,   Size,     Flags
 nvs,             data, nvs,     0x11000,  0xC000,
 otadata,         data, ota,     0x1D000,  0x2000,
 phy_init,        data, phy,     0x1F000,  0x1000,

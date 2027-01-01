@@ -46,6 +46,14 @@ static const char *TAG = "muse_pmu";
 #define REG_LDO_ONOFF1 0x91     /* bit0 = DLDO2 */
 #define REG_BAT_DETECT 0x68     /* bit0 = battery detection: REG_STATUS1 bit3 */
 #define REG_BAT_PERCENT 0xA4
+/* Charger (datasheet register descriptions: iin_lim, module_en,
+ * iprechg_cfg, icc_cfg, iterm_cfg, chg_v_cfg). */
+#define REG_IIN_LIM 0x16        /* bits[2:0] input current limit; POR 001 = 500 mA */
+#define REG_MODULE_EN 0x18      /* bit3 gauge (REG_GAUGE_CTRL), bit1 cell charge enable */
+#define REG_IPRECHG 0x61        /* bits[3:0]: 25*N mA, N to 8; POR 5 = 125 mA */
+#define REG_ICC 0x62            /* bits[4:0]: 25*N mA (N<=8), 200+100*(N-8) mA (N>8), to 1000 mA; eFuse default */
+#define REG_ITERM 0x63          /* bit4 enable, bits[3:0]: 25*N mA, N to 8; POR on, 5 = 125 mA */
+#define REG_CV 0x64             /* bits[2:0]: 1=4.0 2=4.1 3=4.2 4=4.35 5=4.4 V, 0=4.6 V; POR 3 = 4.2 V */
 
 /* INTEN2 / INTSTS2 power-key bits. */
 #define PKEY_POS_EDGE (1u << 0) /* released */
@@ -174,6 +182,87 @@ esp_err_t muse_pmu_keep_rails(uint8_t dcdc, uint16_t ldo)
     ESP_RETURN_ON_ERROR(wr(REG_LDO_ONOFF1, ldo1_new), TAG, "ldo1 off");
     ESP_LOGI(TAG, "rails: DCDC %02x -> %02x, LDO %02x %02x -> %02x %02x", dc & 0x1F, dc_new & 0x1F, ldo0,
              ldo1 & 0x01, ldo0_new, ldo1_new & 0x01);
+    return ESP_OK;
+}
+
+/* A value's code in its table, or -1 when it is not a datasheet step. */
+static int charger_code(const uint16_t *table, size_t n, uint16_t value)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (table[i] == value) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+esp_err_t muse_pmu_config_charger(const muse_pmu_charger_t *cfg)
+{
+    static const uint16_t iin_table[] = { 100, 500, 900, 1000, 1500, 2000 };
+    static const uint16_t cv_table[] = { 4000, 4100, 4200, 4350, 4400 };   /* codes 1..5, never 0 (4.6 V) */
+    static muse_pmu_charger_t s_applied;
+    static bool s_have_applied;
+    if (!s_dev || !cfg) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_have_applied && cfg->iin_ma == s_applied.iin_ma && cfg->ipre_ma == s_applied.ipre_ma &&
+        cfg->icc_ma == s_applied.icc_ma && cfg->iterm_ma == s_applied.iterm_ma && cfg->cv_mv == s_applied.cv_mv) {
+        return ESP_OK;   /* early_power polls this through charge dark, init repeats it */
+    }
+    int iin = charger_code(iin_table, sizeof(iin_table) / sizeof(iin_table[0]), cfg->iin_ma);
+    int cv = charger_code(cv_table, sizeof(cv_table) / sizeof(cv_table[0]), cfg->cv_mv);
+    /* 25 mA steps to 200 mA; 0 would stop pre-charge / never terminate. */
+    int ipre = cfg->ipre_ma && cfg->ipre_ma <= 200 && cfg->ipre_ma % 25 == 0 ? cfg->ipre_ma / 25 : -1;
+    int iterm = cfg->iterm_ma && cfg->iterm_ma <= 200 && cfg->iterm_ma % 25 == 0 ? cfg->iterm_ma / 25 : -1;
+    int icc = -1;
+    if (cfg->icc_ma && cfg->icc_ma <= 200 && cfg->icc_ma % 25 == 0) {
+        icc = cfg->icc_ma / 25;
+    } else if (cfg->icc_ma > 200 && cfg->icc_ma <= 1000 && cfg->icc_ma % 100 == 0) {
+        icc = 8 + (cfg->icc_ma - 200) / 100;
+    }
+    if (iin < 0 || cv < 0 || ipre < 0 || iterm < 0 || icc < 0) {
+        ESP_LOGE(TAG, "charger config rejected (iin %u ipre %u icc %u iterm %u cv %u mA/mV): not datasheet steps",
+                 cfg->iin_ma, cfg->ipre_ma, cfg->icc_ma, cfg->iterm_ma, cfg->cv_mv);
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* Field mask and wanted bits per register; the rest of each register
+     * (reserved bits, the gauge enable) is preserved. Charge enable rides
+     * along: earlier firmware can leave it off like the battery reading. */
+    const struct { uint8_t reg, mask, bits; const char *what; } want[] = {
+        { REG_IIN_LIM, 0x07, (uint8_t)iin, "iin" },
+        { REG_MODULE_EN, 0x02, 0x02, "chg_en" },
+        { REG_IPRECHG, 0x0F, (uint8_t)ipre, "ipre" },
+        { REG_ICC, 0x1F, (uint8_t)icc, "icc" },
+        { REG_ITERM, 0x1F, (uint8_t)(0x10 | iterm), "iterm" },
+        { REG_CV, 0x07, (uint8_t)(cv + 1), "cv" },
+    };
+    uint8_t before[sizeof(want) / sizeof(want[0])], after[sizeof(want) / sizeof(want[0])];
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        ESP_RETURN_ON_ERROR(rd(want[i].reg, &before[i]), TAG, "charger read %s", want[i].what);
+    }
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        uint8_t v = (uint8_t)((before[i] & ~want[i].mask) | want[i].bits);
+        if (v != before[i]) {
+            ESP_RETURN_ON_ERROR(wr(want[i].reg, v), TAG, "charger write %s", want[i].what);
+        }
+    }
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        ESP_RETURN_ON_ERROR(rd(want[i].reg, &after[i]), TAG, "charger read-back %s", want[i].what);
+        ok = ok && (after[i] & want[i].mask) == want[i].bits;
+    }
+    ESP_LOGI(TAG,
+             "charger: iin %u mA (REG16 %02x->%02x), chg_en %u (REG18 %02x->%02x), "
+             "ipre %u mA (REG61 %02x->%02x), icc %u mA (REG62 %02x->%02x), "
+             "iterm %u mA (REG63 %02x->%02x), cv %u mV (REG64 %02x->%02x)%s",
+             cfg->iin_ma, before[0], after[0], (after[1] >> 1) & 1, before[1], after[1], cfg->ipre_ma, before[2],
+             after[2], cfg->icc_ma, before[3], after[3], cfg->iterm_ma, before[4], after[4], cfg->cv_mv, before[5],
+             after[5], ok ? "" : " READ-BACK MISMATCH");
+    if (!ok) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    s_applied = *cfg;
+    s_have_applied = true;
     return ESP_OK;
 }
 

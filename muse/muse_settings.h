@@ -116,9 +116,19 @@ int muse_settings_mic_gain(void);       /* dB, 0..MUSE_MIC_GAIN_MAX */
 int muse_settings_brightness(void);     /* 10..100 */
 int muse_settings_sleep_s(void);        /* 0 = never */
 /* How long a push card stays up (Settings > Display > Notification
- * time): 30, 60 or 120 s, 30 by default. Polled when a card is
- * shown; the card's chirps run for the same span (muse_ui.c). */
+ * time): 30, 60, 120 or 300 s, or 0 = Always (until tapped);
+ * 60 by default until a choice is stored (muse_notify_time.h).
+ * Polled when a card is shown; the card's chirps run for the
+ * same span, capped at 60 s for Always (muse_ui.c). */
 int muse_settings_notify_s(void);
+/* 1.35: Display > Night sleep. While enabled, the local clock between
+ * start and end minute-of-day (0..1439) keeps the screen-off clock hidden
+ * (true dark) and lets Wi-Fi nap on battery, so the watch really sleeps;
+ * the normal screen and Link come back at the end time or on waking.
+ * Off by default; 23:30-07:00 until changed. Device-local. */
+bool muse_settings_night_sleep(void);
+int muse_settings_night_start_min(void);
+int muse_settings_night_end_min(void);
 #if CONFIG_MUSE_MOTION_GESTURES
 bool muse_settings_lift_wake(void);
 bool muse_settings_face_down_quiet(void);
@@ -188,7 +198,10 @@ int muse_settings_saved_speaker_volume(void);
 void muse_settings_set_mic_gain(int db);
 void muse_settings_set_brightness(int pct);
 void muse_settings_set_sleep_s(int secs);
-void muse_settings_set_notify_s(int secs);   /* 30 / 60 / 120; anything else: 30 */
+void muse_settings_set_notify_s(int secs);   /* 30 / 60 / 120 / 300 / 0 Always; else 60 */
+void muse_settings_set_night_sleep(bool on);
+void muse_settings_set_night_start_min(int mins);   /* 0..1439, wraps */
+void muse_settings_set_night_end_min(int mins);
 void muse_settings_set_sleep_when_charged(bool always);
 muse_talk_mode_t muse_settings_talk_mode(void);
 void muse_settings_set_talk_mode(muse_talk_mode_t mode);

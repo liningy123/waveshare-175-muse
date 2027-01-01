@@ -23,3 +23,9 @@ void muse_options_ui_start(int width, int height, bool round, const lv_font_t *f
 void muse_options_ui_tick(bool available);
 /* The picker covers the screen: its touches are not the face's push-to-talk. */
 bool muse_options_ui_open(void);
+/* WB unread notifications on the chip (red dot + 未读通知 / 未读信息 N 条) */
+void muse_options_ui_set_unread(int n, void (*open)(void), void (*clear)(void));
+/* 1.0.20/1.0.21: true while the unread pill is actually on screen, and the
+ * pill's top offset (the plush home moves it between state row and date row). */
+bool muse_options_ui_pill_visible(void);
+void muse_options_ui_pill_set_y(int y);

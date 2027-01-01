@@ -283,6 +283,12 @@ static void finish(const char *banner, int ms, const char *why)
 #if CONFIG_MUSE_VIDEO
     s_close_gen = muse_video_gen() + 1;
 #endif
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.12 (ning): no call-end words and no black box after a
+     * call -- normally nothing over the character. Problem
+     * banners still show. */
+    if (banner && strcmp(banner, "通话结束") == 0) banner = NULL;
+#endif
     if (banner) {
         s_banner = banner;
         s_banner_until_us = now_us() + ms * 1000LL;
@@ -2028,7 +2034,14 @@ void muse_call_build(lv_obj_t *face, int top, bool small)
     lv_obj_set_size(s_calling, muse_board->width, muse_board->height);
     lv_obj_set_pos(s_calling, 0, 0);
     lv_obj_set_style_bg_color(s_calling, lv_color_black(), 0);
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.2: transparent -- the plush character keeps animating
+     * under the calling words; no black cover, no avatar/pixel
+     * picture, the whole call stays on the current theme. */
+    lv_obj_set_style_bg_opa(s_calling, LV_OPA_TRANSP, 0);
+#else
     lv_obj_set_style_bg_opa(s_calling, LV_OPA_COVER, 0);
+#endif
     lv_obj_remove_flag(s_calling, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_calling, LV_OBJ_FLAG_CLICKABLE);
     s_calling_face = lv_image_create(s_calling);   /* first: under the words */
@@ -2045,7 +2058,14 @@ void muse_call_build(lv_obj_t *face, int top, bool small)
     lv_obj_set_width(s_calling_lbl, muse_board->width * 7 / 10);
     lv_label_set_long_mode(s_calling_lbl, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(s_calling_lbl, LV_TEXT_ALIGN_CENTER, 0);
+#if CONFIG_MUSE_PLUSH175
+    /* Above the character's head (ink from ~216 on the 466 panel),
+     * on the state row under the clock (1.0.3 header proportions;
+     * was height/4 = 116, which now sits on the date). */
+    lv_obj_align(s_calling_lbl, LV_ALIGN_TOP_MID, 0, 176);
+#else
     lv_obj_center(s_calling_lbl);
+#endif
     s_calling_step = lv_label_create(s_calling);   /* hidden unless muse_call_steps_visible() */
     lv_obj_set_style_text_font(s_calling_step, small ? &lv_font_montserrat_14 : &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(s_calling_step, lv_color_hex(0xb8b2d6), 0);
@@ -2183,6 +2203,11 @@ bool muse_call_tick(void)
         if (strcmp(lv_label_get_text(s_calling_lbl), text) != 0) {
             lv_label_set_text(s_calling_lbl, text);
         }
+#if CONFIG_MUSE_PLUSH175
+        /* 1.0.2: no plain/avatar picture -- the plush home behind
+         * this transparent overlay is the call's picture. */
+        lv_obj_add_flag(s_calling_face, LV_OBJ_FLAG_HIDDEN);
+#else
         /* The avatar's plain picture behind it at 40 %, when the avatar face
          * is picked and stored (mg_face.c hands it over; none: black). */
         static uint32_t face_ver = UINT32_MAX;
@@ -2198,6 +2223,7 @@ bool muse_call_tick(void)
         if (lv_obj_has_flag(s_calling_face, LV_OBJ_FLAG_HIDDEN) == (face_img != NULL)) {
             lv_obj_set_flag(s_calling_face, LV_OBJ_FLAG_HIDDEN, !face_img);
         }
+#endif
         /* Bench/debug images, or call.steps=1: the BLE call start's step and the time since the tap. */
         bool steps = muse_call_steps_visible(MUSE_CALL_BENCH_IMAGE, s_steps_word);
         if (s_calling_step && lv_obj_has_flag(s_calling_step, LV_OBJ_FLAG_HIDDEN) == steps) {

@@ -116,12 +116,57 @@ static muse_gpio_button_t s_boot;
 static muse_gpio_button_t s_pwr;
 #endif
 
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175
+/* 1.29, raised 1.30: explicit charger setup for ning's base 1.75 and its 2000 mAh
+ * cell. The board's battery header is a 3.7 V lithium one (Waveshare's
+ * spec/schematic, MX1.25), so CV is the standard 4.20 V -- also the
+ * AXP2101's POR value, and the safe direction if an earlier firmware
+ * left 4.35/4.4 V behind; a 3.8 V high-voltage cell would only
+ * under-charge slightly at 4.20 V, never over-charge. The cell itself
+ * is not in the schematic (sold separately), so nothing here assumes
+ * more than 3.7 V nominal / 2000 mAh.
+ * ICC 900 mA = 0.45C (1.30: ning chose 900 over the 700 of 1.29 and
+ * over 800 -- faster charging wins). The linear charger burns
+ * ~(5.0-3.7) V * ICC as heat in the PMU inside the printed shell
+ * (~1.17 W at 900 mA mid-charge, against 0.91 W at 700), so the
+ * shell will run warmer while charging; that is the accepted cost.
+ * The input limit rises with it, 1000 -> 1500 mA: it is shared with
+ * the running system (~300 mA awake), so at 1000 mA the cell could
+ * never actually see 900 mA with the screen on. Its POR 500 mA is
+ * shared the same way, so without lifting it no ICC setting charges
+ * faster than ~200-500 mA. A weak USB source folds back on VINDPM
+ * instead of browning out. Pre-charge 100 mA and termination 100 mA
+ * (C/20) bracket the CC phase. Written explicitly and read back by
+ * muse_pmu_config_charger(), which logs every register before/after.
+ * Not applied to the 1.75C: its bundled cell is a different, smaller
+ * one this file also serves, and 900 mA is sized for 2000 mAh only.
+ * Called from early_power (every boot, charge-dark poll included --
+ * dark charging is the main charge and must not wait for init) and
+ * again from init; muse_pmu_config_charger() makes repeats no-ops. */
+static void charger175(void)
+{
+    static const muse_pmu_charger_t cfg = {
+        .iin_ma = 1500, .ipre_ma = 100, .icc_ma = 900, .iterm_ma = 100, .cv_mv = 4200,
+    };
+    static bool s_fail_logged;   /* early_power polls through charge dark */
+    esp_err_t err = muse_pmu_config_charger(&cfg);
+    if (err != ESP_OK && !s_fail_logged) {
+        s_fail_logged = true;
+        ESP_LOGW(TAG, "charger config failed (%s): PMU keeps its previous charge settings",
+                 esp_err_to_name(err));
+    }
+}
+#endif
+
 /* Charge dark (muse_charge_dark.h): the AXP2101 says whether USB or the
  * PWR key turned the board on; BOOT (GPIO0) held counts as a key. */
 static esp_err_t early_power(muse_cd_reading_t *out)
 {
     ESP_RETURN_ON_ERROR(bsp_i2c_init(), TAG, "i2c init");
     ESP_RETURN_ON_ERROR(muse_pmu_early(bsp_i2c_get_handle(), out), TAG, "pmu");
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175
+    charger175();
+#endif
     gpio_set_direction(GPIO_NUM_0, GPIO_MODE_INPUT);
     gpio_pullup_en(GPIO_NUM_0);
     out->by_key |= gpio_get_level(GPIO_NUM_0) == 0;
@@ -171,6 +216,9 @@ static esp_err_t init(void)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "unused rails left on (%s)", esp_err_to_name(err));
     }
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175
+    charger175();   /* no-op when early_power already applied it */
+#endif
     return ESP_OK;
 }
 

@@ -47,6 +47,9 @@
 #include "muse_state.h"
 #include "muse_text.h"
 #include "muse_ui.h"
+#if CONFIG_MUSE_PLUSH175
+#include "muse_plush175.h"
+#endif
 #include "muse_voice.h"
 #include "muse_wifi.h"
 #if CONFIG_MUSE_VIDEO_WIFI
@@ -157,6 +160,11 @@ void muse_app_run(const muse_board_t *board)
     muse_video_wifi_start();
 #endif
     ESP_ERROR_CHECK(muse_ui_start());
+#if CONFIG_MUSE_PLUSH175
+    /* Test 1.0 plush home: grab the 384x320 face buffer (245,760 B) + mmap the
+     * frames pack now, before Wi-Fi/BLE/session fragment PSRAM. */
+    muse_plush175_start();
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     /* After muse_ui_start(): ST7701S 9-bit SPI init bit-bangs and releases
      * GPIO41/48 during display_start(), so SX1262 SPI3_HOST claims them after. */

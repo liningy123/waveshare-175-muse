@@ -4602,7 +4602,7 @@ static cJSON *wg1200_notify_command(cJSON *params) {
     }
 
     /* No duration_s given: Settings > Display > Notification time
-     * (30 s default); an explicit duration_s still wins. */
+     * (60 s default, 0 = Always); an explicit duration_s still wins. */
     int duration_s = muse_settings_notify_s();
     cJSON *dur_item = params ? cJSON_GetObjectItem(params, "duration_s") : NULL;
     if (dur_item && !cJSON_IsNull(dur_item)) {

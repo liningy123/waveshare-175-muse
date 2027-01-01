@@ -430,6 +430,11 @@ static uint16_t *face_render(const uint8_t *jpeg, size_t len, face_size_t size, 
 static uint16_t *s_plain FACE_PSRAM_BSS;
 static void face_plain_render(const uint8_t *jpeg, size_t len)
 {
+#if CONFIG_MUSE_PLUSH175
+    (void)jpeg;
+    (void)len;
+    return;   /* 1.0.2: no plain picture beside the plush theme */
+#endif
     free(s_plain);
     int w = muse_board->width, h = muse_board->height, iw, ih, sc;
     s_plain = FACE_MALLOC((size_t)w * h * sizeof(uint16_t));
@@ -722,6 +727,13 @@ static bool face_rec_is_mine(const face_rec_t *r, const uint8_t *owner_now)
 /* What shows now: the avatar face over the picture, or the default. */
 static void face_apply(uint16_t *rendered)
 {
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.2: plush is the only theme -- no avatar picture is shown
+     * and nothing falls back to pixel. (muse_ui also drops these
+     * hand-overs; not allocating here saves the 434 KB renders.) */
+    free(rendered);
+    return;
+#endif
     taskENTER_CRITICAL(&s_mux);
     bool show = face_avatar_shown(s_pick, s_have);
     taskEXIT_CRITICAL(&s_mux);

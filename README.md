@@ -1,9 +1,11 @@
 # Waveshare 1.75" Round AMOLED — Muse Firmware
 
-**Version 1.24** — based on the hardware-verified v1.21; the
-1.22–1.24 changes below are compile-verified (see "Building"),
-not yet hardware-verified in this cleaned tree.
-Supersedes v1.21.
+**Version 1.42** (unified numbering; the private build was stamped
+1.0.42) — hardware-flashed and boot/log-verified 2027-01-01.
+Plush home, push-card stack with swipe animation, festival
+screensaver (New Year image hardware-verified on screen), control
+centre, dot-matrix face. See [docs/release-1.42.md](docs/release-1.42.md)
+and [docs/flashing-1.42.md](docs/flashing-1.42.md).
 
 Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.75** (base TF-card
 version, 16 MB flash, 8 MB PSRAM, 466×466 CO5300 AMOLED, QMI8658 IMU),
@@ -15,7 +17,7 @@ dual-slot wireless (OTA) updates, and an optional Bambu Lab printer
 status page via Home Assistant.
 
 > 基于 Muse gadget SDK 的微雪 ESP32-S3-Touch-AMOLED-1.75 圆屏固件
-> （v1.24，基于 v1.21 真机验证版；1.22–1.24 改动为编译验证）：
+> （1.42 统一版号，2027-01-01 真机刷入并通过启动/日志检查）：
 > 实时语音通话、按键语音、唤醒词、本地中文 TTS、
 > 推送卡片、360° 重力旋转、息屏表盘、设置界面、双槽无线升级，
 > 以及经 Home Assistant 的拓竹打印机状态页。
@@ -29,18 +31,36 @@ Muse UI / 语音代码，但**固件、分区表、刷法各自独立，不要�
 |---|---|---|
 | 硬件 | Waveshare ESP32-S3-Touch-AMOLED-1.75，466×466 AMOLED，16 MB Flash | 谷仓电子徽章（SDGOODS），360×360 ST77916 LCD，32 MB Flash |
 | 按键 | 电源键 + BOOT 键 | 只有电源键（右下 4–5 点间靠 5 点），无 BOOT 键 |
-| 固件版本线 | 1.24（本页下文） | 重制版 0.23 + WB 修复，真机确认连划不卡死 |
+| 固件版本线 | 1.42（本页下文） | 重制版 0.23 + WB 修复，真机确认连划不卡死 |
 | 分区表 / 配置 | `partitions_muse_175.csv` / `sdkconfig.muse-waveshare-s3-175` | `partitions_muse_32mb.csv` / `sdkconfig.muse-sdgoods-badge` + `sdkconfig.muse-badge-185` |
 | 刷法 | USB 首刷，之后双槽 OTA / 局域网无线升级 | USB 刷机（地址表见徽章文档），无 OTA 入口 |
 | 文档 | 本 README | [docs/badge-185.md](docs/badge-185.md)：硬件简介、固件、教程、注意事项 |
 
 两台都不在本仓库提供固件二进制（.bin）：私人构建含受限字体
-（MiSans / soRound，仅个人使用），LingTTS 为社区许可预编译
 组件；仓库只给源码与配置，公开构建默认 Noto Sans SC（OFL）。
 刷机一律不 erase_flash、不擦 NVS（保配对）；token 经串口写入、
 永不进聊天或仓库。
 
-## Highlights (since v1.21)
+## Highlights (1.42)
+
+- **Plush home** — whole-character frame animation (`frames.bin` in
+  the `files` partition, not in this repo), Montserrat time, Ready
+  state, copied-shape Wi-Fi/battery icons (solid white battery,
+  black cut-out number, colour charging bolt outside the frame).
+- **Push-card stack** — up to 5 cards, follow-finger left/right
+  swipe with loop-around, 知道了/稍后， unread entry on home
+  (drag it away to clear all), bottom subtitle hidden while a
+  card shows.
+- **Festival screensaver** — fully automatic on festival days
+  (image relayed via Home Assistant `www/muse175/festivals/`),
+  returns to the chosen face afterwards; New Year verified.
+- **LVGL label-draw deadlock fix** — see `patches/`; keep it with
+  the source, a component re-pull loses it. `LV_USE_TJPGD` stays off.
+- Known unfixed: long push/reply text truncation by layered small
+  buffers and stale bottom subtitle after card close ("回复不全");
+  occasional stall releasing a ~30 s long-press voice note.
+
+## Highlights (since v1.21, historical)
 
 - **Dot-matrix watch face (style 2)** — Settings > Display > Clock
   style now offers 简约 (minimal, style 0) and 点阵 (dot-matrix,
@@ -192,7 +212,7 @@ tap Settings > About > Wireless update.
   免费公开、可自由使用与再分发；OFL 许可全文随仓库附在
   `muse/fonts/LICENSE-noto-cjk.txt`。其余字体（Montserrat / Unifont /
   Twemoji 子集）按各自许可，文本同在 `muse/fonts/LICENSE-*.txt`。
-  仓库不含任何商业/专有字体（如 MiSans），也不含字体源文件（TTF/OTF）。
+  仓库不含任何商业/专有字体（如 CJK font），也不含字体源文件（TTF/OTF）。
 - **表盘**：本仓库的息屏表盘（`muse/muse_watch175_face.c`）含两款
   本项目原创表盘——简约（style 0）与点阵（style 2，5×7 点阵数字、
   星空、底部弧形英文电量/天气文字，设置 → 显示 → 表盘模式切换，

@@ -1297,6 +1297,13 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
         }
         return false;
     }
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.2: foreground residents (weather/festival/picture) return
+     * their PSRAM before the ~393 KB scratch below allocates; the
+     * plush buffer (now one 384x320 frame) stays resident. 1.0.1
+     * connected at 313 KB free and failed "Out of memory". */
+    muse_ui_foreground_release_wait(800);
+#endif
     /* v32: session scratch below is ~393 KB of PSRAM; log headroom so a
      * future "Out of memory" (v31, ~300 KB free) is diagnosable. */
     ESP_LOGI(TAG, "connect: free PSRAM %u (largest %u), internal %u",
@@ -4509,7 +4516,7 @@ extern "C" void muse_hatch_start(void)
     }
     s_turn.tts_msg = -1;
 #if CONFIG_MUSE_REALTIME_VOICE
-    muse_voice_call_init();   /* calls stay unavailable if it fails; notes still work */
+    /* 1.25: voice_call lazy-init on first call (frees ~0.75MB PSRAM for TTS) */
 #endif
     /* Stack in PSRAM: TLS, Noise and the MP3 decoder (~16 KB of scratch) all run here. */
     if (!s_cmds || !s_events || !s_in || !s_out || !s_turn.chunk ||

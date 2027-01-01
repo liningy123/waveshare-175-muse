@@ -67,9 +67,16 @@ int32_t muse_rotate175_phi_mdeg(void);
  * full frames and turn partial flushes into full redraws. */
 bool muse_rotate175_active(void);
 
-/* Shake-to-dizzy is showing (about 2 s after a shake): muse_ui feeds
- * an eased envelope of this to the avatar pose while it holds. */
+/* Shake-to-dizzy is showing (the 4 s timeline after a shake). */
 bool muse_rotate175_dizzy(void);
+
+/* 1.29: progress (0..1) through the 4 s dizzy timeline -- startled
+ * lean-back, accelerating spiral sway, sitting dazed, head shake,
+ * pop back up -- or 0 when not dizzy. muse_ui feeds this to the
+ * avatar pose as pose.dizzy; the renderer derives the envelope and
+ * every phase from it, so a throttled frame rate still lands on the
+ * right phase. A re-shake mid-timeline does not restart it. */
+float muse_rotate175_dizzy_progress(void);
 
 /* v58: finger down/up (muse_touch read). While down, phi freezes so
  * the picture does not turn under the finger and the touch transform

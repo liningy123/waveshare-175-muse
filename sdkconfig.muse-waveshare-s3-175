@@ -14,7 +14,7 @@ CONFIG_LV_FONT_MONTSERRAT_40=y
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
 CONFIG_LWIP_TCP_WND_DEFAULT=16384
 CONFIG_LV_USE_LODEPNG=y
-CONFIG_LV_USE_TJPGD=y
+CONFIG_LV_USE_TJPGD=n  # must stay off: ROM jd_prepare conflict
 CONFIG_MUSE_WAKEWORD_SENSITIVITY_HIGH=y
 # Local TTS voice-note replies (LingTTS; model/frontend live in the
 # lingtts_model/lingtts_fe data partitions, mmap'd only while speaking).
@@ -35,3 +35,6 @@ CONFIG_LV_DEF_REFR_PERIOD=8
 # App task stacks in PSRAM (TTS worker stack stays internal RAM);
 # recovers internal RAM for Wi-Fi/tunnel DMA.
 CONFIG_MUSE_STACKS_IN_PSRAM=y
+
+# Plush home (1.42); frames.bin goes to the files partition separately.
+CONFIG_MUSE_PLUSH175=y

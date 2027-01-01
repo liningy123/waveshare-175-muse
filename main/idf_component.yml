@@ -13,7 +13,7 @@
 # limitations under the License.
 
 dependencies:
-  espressif/esp_websocket_client: "~1.2"
+  # espressif/esp_websocket_client: "~1.2"   # build-env workaround: cache copy blocked on example PEMs; unused by sources
   espressif/cjson: "~1.7"
   espressif/led_strip: "~3.0"
   # The ESP32-2432S028 (CYD) status screen.

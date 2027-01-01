@@ -38,6 +38,8 @@
 static volatile muse_mode_t s_mode = MUSE_MODE_BOOT;
 static volatile int64_t s_mode_since_us;
 static volatile float s_level;
+static volatile float s_mic_peak;
+static volatile int64_t s_mic_peak_us;
 static volatile float s_progress;
 static volatile int64_t s_last_poke_us;
 static volatile int64_t s_happy_until_us;
@@ -128,6 +130,28 @@ void muse_state_set_level(float level)
 float muse_state_level(void)
 {
     return s_level;
+}
+
+void muse_state_set_mic_level(float level)
+{
+    int64_t now = esp_timer_get_time();
+    float held = s_mic_peak;
+    int64_t dt = now - s_mic_peak_us;
+    if (dt > 0) {   /* ~250 ms release, linear is close enough */
+        held -= (float)dt / 250000.0f;
+        if (held < 0) held = 0;
+    }
+    if (level > held) held = level > 1 ? 1 : level;
+    s_mic_peak = held;
+    s_mic_peak_us = now;
+}
+
+float muse_state_mic_level(void)
+{
+    int64_t dt = esp_timer_get_time() - s_mic_peak_us;
+    if (dt > 300000) return 0;   /* mic shut: no stale wave */
+    float held = s_mic_peak - (float)dt / 250000.0f;
+    return held > 0 ? held : 0;
 }
 
 void muse_state_set_progress(float progress)
@@ -237,7 +261,7 @@ void muse_state_set_presence(muse_presence_t presence, const char *text)
     muse_text_strip_system(label);   /* 1.20 red line */
     muse_text_to_label(label, sizeof(label));   /* the state label's font: no emoji, stand-ins for curly quotes */
 #if CONFIG_MUSE_BAMBU175
-    /* The server's activity_text is English work status; this board's state
+    /* The server's activity_text is English work status; ning's state
      * label never shows it as English. Known phrases keep their
      * detail through the ZH table; any other all-English text falls
      * back to the presence word. Text already carrying CJK (the

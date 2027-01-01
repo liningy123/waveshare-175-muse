@@ -26,6 +26,14 @@
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
 #include "sdkconfig.h"
+#if CONFIG_MUSE_BOARD_WAVESHARE_S3_175 && CONFIG_LV_USE_TJPGD
+/* 1.29 guard (badge 1.32 pattern): LVGL's TJpgDec jd_prepare/jd_decomp
+ * strong symbols override the ROM's, but LVGL's JDEC layout differs
+ * from rom/tjpgd.h below, so face.jpg decoding reads jd->device at the
+ * wrong offset. Keep CONFIG_LV_USE_TJPGD off for this board (see
+ * devices/sdkconfig.muse-ning-local) so jd_prepare stays the ROM's. */
+#error "CONFIG_LV_USE_TJPGD overrides the ROM jd_prepare/jd_decomp with an incompatible JDEC layout; keep it off on the Waveshare 1.75 (sdkconfig.muse-ning-local)"
+#endif
 /* The decoder's work area in PSRAM: the face holds no internal RAM (mg_face.c). */
 #define FACE_JPEG_POOL_ALLOC(n) heap_caps_malloc((n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #else

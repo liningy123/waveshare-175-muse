@@ -30,6 +30,7 @@
 #endif
 
 #include "muse_link.h"
+#include "muse_notify_time.h"   /* 1.31: push-card choices / default */
 #include "muse_owner_keys.h"
 #include "muse_server_hosts.h"
 
@@ -46,7 +47,9 @@ static struct {
     uint8_t mic_gain;
     uint8_t brightness;
     uint16_t sleep_s;
-    uint16_t notify_s;    /* push card time on screen: 30 / 60 / 120 */
+    uint16_t notify_s;    /* push card time: 30 / 60 / 120 / 300 / 0 = Always */
+    bool night_sleep;     /* 1.35: Display > Night sleep schedule on/off */
+    uint16_t night_start_min, night_end_min;   /* minutes since midnight */
     bool sleep_charged;   /* Display > Sleep when charged: true = Always (the default), false = Never */
     uint8_t talk;       /* muse_talk_mode_t */
     bool haptics;       /* the motor's buzz at the talk threshold */
@@ -65,7 +68,10 @@ static struct {
     .mic_gain = MUSE_MIC_GAIN_TUNED,
     .brightness = 100,
     .sleep_s = 120,   /* desk and dev boards: 2 min */
-    .notify_s = 30,
+    .notify_s = MUSE_NOTIFY_DEFAULT_S,   /* 1.31: 60 s until chosen otherwise */
+    .night_sleep = false,
+    .night_start_min = 23 * 60 + 30,
+    .night_end_min = 7 * 60,
     .sleep_charged = true,
     .talk = MUSE_TALK_BUTTON,   /* "Button only" by default; boards without the choice ignore it */
     .haptics = true,
@@ -219,12 +225,28 @@ esp_err_t muse_settings_init(void)
 #endif
     load_u8("bright", &s.brightness);
     nvs_get_u16(s_nvs, "sleep_s", &s.sleep_s);
-    nvs_get_u16(s_nvs, "notify_s", &s.notify_s);
-    if (s.notify_s != 30 && s.notify_s != 60 && s.notify_s != 120) {
-        s.notify_s = 30;
+    /* 1.31: no stored key = never chosen, so the 60 s default
+     * stands (the old firmware only wrote this key when the row
+     * was tapped); a stored choice -- 30 included -- is kept,
+     * and a stored value that is none of the five choices
+     * falls back to the default. */
+    if (nvs_get_u16(s_nvs, "notify_s", &s.notify_s) == ESP_OK) {
+        s.notify_s = (uint16_t)muse_notify_normalize(s.notify_s);
     }
     if (nvs_get_u8(s_nvs, "sleep_chg", &b) == ESP_OK) {
         s.sleep_charged = b != 0;
+    }
+    if (nvs_get_u8(s_nvs, "night_on", &b) == ESP_OK) {
+        s.night_sleep = b != 0;
+    }
+    {
+        uint16_t v16;
+        if (nvs_get_u16(s_nvs, "night_s", &v16) == ESP_OK && v16 < 1440) {
+            s.night_start_min = v16;
+        }
+        if (nvs_get_u16(s_nvs, "night_e", &v16) == ESP_OK && v16 < 1440) {
+            s.night_end_min = v16;
+        }
     }
     load_u8("talk", &s.talk);
     if (s.talk > MUSE_TALK_BUTTON) {
@@ -347,6 +369,9 @@ int muse_settings_brightness(void) { return s.brightness; }
 int muse_settings_sleep_s(void) { return s.sleep_s; }
 int muse_settings_notify_s(void) { return s.notify_s; }
 bool muse_settings_sleep_when_charged(void) { return s.sleep_charged; }
+bool muse_settings_night_sleep(void) { return s.night_sleep; }
+int muse_settings_night_start_min(void) { return s.night_start_min; }
+int muse_settings_night_end_min(void) { return s.night_end_min; }
 muse_talk_mode_t muse_settings_talk_mode(void) { return (muse_talk_mode_t)s.talk; }
 bool muse_settings_haptics(void) { return s.haptics; }
 
@@ -607,7 +632,7 @@ void muse_settings_set_sleep_s(int secs)
  * next push card polls it (muse_chat_session.cpp, main/app.c). */
 void muse_settings_set_notify_s(int secs)
 {
-    s.notify_s = (secs == 60 || secs == 120) ? (uint16_t)secs : 30;
+    s.notify_s = (uint16_t)muse_notify_normalize(secs);
     nvs_set_u16(s_nvs, "notify_s", s.notify_s);
     nvs_commit(s_nvs);
 }
@@ -617,6 +642,34 @@ void muse_settings_set_sleep_when_charged(bool always)
 {
     s.sleep_charged = always;
     save_u8("sleep_chg", always);
+}
+
+/* 1.35: Night sleep schedule, device-local. */
+void muse_settings_set_night_sleep(bool on)
+{
+    s.night_sleep = on;
+    save_u8("night_on", on);
+}
+
+static uint16_t night_min_clamp(int mins)
+{
+    int m = mins % 1440;
+    if (m < 0) m += 1440;
+    return (uint16_t)m;
+}
+
+void muse_settings_set_night_start_min(int mins)
+{
+    s.night_start_min = night_min_clamp(mins);
+    nvs_set_u16(s_nvs, "night_s", s.night_start_min);
+    nvs_commit(s_nvs);
+}
+
+void muse_settings_set_night_end_min(int mins)
+{
+    s.night_end_min = night_min_clamp(mins);
+    nvs_set_u16(s_nvs, "night_e", s.night_end_min);
+    nvs_commit(s_nvs);
 }
 
 void muse_settings_set_text_size(int size)

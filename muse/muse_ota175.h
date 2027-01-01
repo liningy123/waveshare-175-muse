@@ -1,4 +1,4 @@
-/* 1.11: LAN OTA for the Waveshare 1.75. Settings row fetches
+/* 1.11: LAN OTA for ning's Waveshare 1.75. Settings row fetches
  * http://<HA host>/local/muse175/update.bin (HA www folder; 1.16 fixed
  * name, overwritten per release and deleted after upgrading) into
  * the idle OTA slot, verifies, sets boot slot and restarts. Rollback

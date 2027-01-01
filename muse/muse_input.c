@@ -300,7 +300,7 @@ void muse_input_user_touch(void)
 static const char *TAG = "muse_input";
 
 #define POLL_MS 10
-#define REST_POLL_MS 50        /* screen off and paused: still quick to wake */
+#define REST_POLL_MS 100       /* WB wb2 power: was 50 (20 wakes/s); the 1.75 has no wait_buttons, so this loop is its only poll */
 #define REST_WAIT_MS 1000      /* paused, buttons that interrupt: the rest waits this long */
 #define NAP_WAIT_MS 10000      /* ... and Wi-Fi napping */
 #define POWER_MS 2000          /* refresh battery */
@@ -1175,11 +1175,12 @@ static bool update_power(void)
      * deep sleep. While the clock shows, LVGL must keep running; once
      * it expires/hides, the pause below resumes on its own. */
     pause = pause && !muse_ui_clock175_showing();
-    /* 1.19: battery double-tap opt-in (default off): keep touch
-     * scanning and LVGL up while true-dark so the cover can see the
-     * double tap. Panel stays asleep; CPU/LVGL/touch stay up, so
-     * standby is much shorter -- the Settings note says so. */
-    pause = pause && !muse_ui_clock175_battery_double_tap();
+    /* 1.29: no battery double-tap opt-in any more (the 1.19 switch and
+     * its NVS item are gone): true dark on battery always pauses --
+     * display, touch scanning and LVGL stop, CPU drops -- so standby
+     * cannot be silently eaten by touch scanning. Double-tap wake
+     * survives only where pause never engages: plugged in (true dark)
+     * and while the screen-off clock face is lit. */
 #endif
 #if CONFIG_MUSE_MIRROR
     /* The viewer needs LVGL timers even while the physical screen is dark. */
@@ -1235,6 +1236,14 @@ static bool update_wifi_nap(TickType_t now, bool paused)
      * (s_nap_now) still naps. Cost is battery, the price of
      * screen-off push; plugged in never napped anyway. */
     if (!s_nap_now) nap = false;
+    /* 1.35: Night sleep (Display > Night sleep): inside its hours the
+     * screen-off clock is suppressed (true dark) and the nap is allowed
+     * again, so the watch really sleeps and no push reaches it until the
+     * window ends or the screen wakes. On USB paused stays false, so
+     * plugging in keeps Wi-Fi. */
+    if (!s_nap_now && muse_ui_night_sleep_active()) {
+        nap = paused && !muse_voice_notes_waiting();
+    }
 #endif
     if (nap != napping) {
         napping = nap;
@@ -2820,6 +2829,41 @@ static bool console_command(char *line, bool whole)
         muse_state_set_as_if_battery(true);
         set_asleep(true, "serial");
         s_nap_now = true;
+        return true;
+    }
+    /* 1.35 bench: Display > Night sleep without walking the steppers.
+     * "night=on" / "night=off", "night=HHMM-HHMM" sets both ends, and
+     * "night?" (or any of the above) prints the stored window and whether
+     * it is active now. */
+    /* 1.36 bench: Text size without dragging the slider. */
+    if (!strncmp(line, "text=", 5)) {
+        muse_settings_set_text_size(atoi(line + 5));
+        printf("@text %d\n", muse_settings_text_size());
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(line, "night?") || !strncmp(line, "night=", 6)) {
+        if (!strcmp(line, "night=on")) {
+            muse_settings_set_night_sleep(true);
+        } else if (!strcmp(line, "night=off")) {
+            muse_settings_set_night_sleep(false);
+        } else if (line[5] == '=' && strchr(line + 6, '-')) {
+            char buf[24];
+            strlcpy(buf, line + 6, sizeof(buf));
+            char *dash = strchr(buf, '-');
+            if (dash) {
+                *dash = '\0';
+                int a = atoi(buf), b = atoi(dash + 1);
+                muse_settings_set_night_start_min((a / 100) * 60 + a % 100);
+                muse_settings_set_night_end_min((b / 100) * 60 + b % 100);
+            }
+        }
+        printf("@night %s window %02d:%02d-%02d:%02d active %d\n",
+               muse_settings_night_sleep() ? "on" : "off",
+               muse_settings_night_start_min() / 60, muse_settings_night_start_min() % 60,
+               muse_settings_night_end_min() / 60, muse_settings_night_end_min() % 60,
+               muse_ui_night_sleep_active() ? 1 : 0);
+        fflush(stdout);
         return true;
     }
     /* Bench: the mic ring on or off without a capture (a test pattern for a

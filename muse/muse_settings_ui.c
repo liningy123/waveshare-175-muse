@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+
 #if LV_USE_SNAPSHOT && CONFIG_MUSE_AVATAR_SYNC && CONFIG_MUSE_UI_THEME
 #include <stdatomic.h>
 #endif
@@ -49,6 +50,7 @@
 #include "muse_lang.h"
 #include "muse_keypad.h"
 #include "muse_link.h"
+#include "muse_notify_time.h"   /* 1.31: five push-card choices */
 #include "muse_passcode.h"
 #include "muse_passcode_ui.h"
 #include "muse_sd175.h"
@@ -108,12 +110,14 @@
  * the millimeter minimums below (scale_geometry()). Compact panels (240 and
  * under, or narrower than 300) keep their tighter rows.
  */
-#define LIST_W_REF 330
+#define LIST_W_REF 398   /* 1.37: near the 466 circle's width (was 330) */
+#define LIST_EDGE_REF 34  /* 1.37: glass margin at the widest point */
 #define LIST_TOP_REF 84
 #define ROW_H_REF 58
 #define MAX_APS 12
 
 static int s_list_w = LIST_W_REF, s_list_top = LIST_TOP_REF, s_row_h = ROW_H_REF, s_radius = 18, s_gap = 10;
+static int s_list_edge = LIST_EDGE_REF;   /* 1.37 chord margin, scaled */
 static int s_pad = 16, s_icon_px = 24, s_icon_gap = 12, s_value_w = 130, s_title_top = 42;
 static const lv_font_t *s_font_label = &lv_font_montserrat_20, *s_font_value = &lv_font_montserrat_16;
 static const lv_font_t *s_font_title = &lv_font_montserrat_20;
@@ -191,11 +195,22 @@ static void scale_geometry(void)
             s_menu_factor = f;
         }
     }
-    int m = pr(14 * k) > 6 ? pr(14 * k) : 6;
-    double a = muse_home_safe_half(s_list_top, m), b = muse_home_safe_half(s_list_top + s_row_h, m);
-    int chord = (int)(2 * (a < b ? a : b));
     int list_w = pr(LIST_W_REF * k);
-    s_list_w = chord < list_w ? chord : list_w;
+    s_list_edge = pr(LIST_EDGE_REF * k);
+    if (muse_board->round) {
+        /* 1.37 (ning): the round panel's chord is followed per row now
+         * (wheel_arc_inset): a row is inset by how far its height cuts the
+         * circle, so the list itself may run near full width at the centre
+         * (LIST_EDGE_REF off the glass) instead of hiding in a 330 column. */
+        int cap = w - 2 * s_list_edge;
+        if (list_w > cap) list_w = cap;
+    } else {
+        int m = pr(14 * k) > 6 ? pr(14 * k) : 6;
+        double a = muse_home_safe_half(s_list_top, m), b = muse_home_safe_half(s_list_top + s_row_h, m);
+        int chord = (int)(2 * (a < b ? a : b));
+        if (list_w > chord) list_w = chord;
+    }
+    s_list_w = list_w;
     /* The generated fonts have text only: the symbols in titles, rows and
      * values (back arrow, check marks, Wi-Fi, refresh, charge) come from
      * LVGL's built-in Montserrat, which carries them. */
@@ -254,8 +269,9 @@ static lv_obj_t *s_passp, *s_pass_lockp;                   /* Passcode and its L
 static lv_obj_t *s_facep;                                   /* Watch face */
 #if CONFIG_MUSE_BAMBU175
 static lv_obj_t *s_clockp;                                  /* v46 clock style picker */
-static lv_obj_t *s_clock_checks[3];
+static lv_obj_t *s_clock_checks[4];
 static lv_obj_t *s_clock_style_val;                         /* Display page's Clock style value */
+static lv_obj_t *s_night_start_val, *s_night_end_val;       /* 1.35: Display page's Night sleep times */
 static lv_obj_t *s_rotatep, *s_printerp;                    /* 1.16: Rotation / 3D printer options */
 static lv_obj_t *s_rotate_checks[3];
 static lv_obj_t *s_printer_sw, *s_printer_host_val, *s_printer_token_val;
@@ -288,6 +304,7 @@ static bool s_going_back;
 
 /* Home values. */
 static lv_obj_t *s_home_wifi, *s_home_hatch, *s_home_ble, *s_home_sound, *s_home_sleep, *s_home_battery, *s_about;
+static lv_obj_t *s_home_printer;   /* 1.40: main-list 3D printer status (On/Off) */
 static lv_obj_t *s_home_talk, *s_home_about, *s_home_power, *s_home_dev, *s_home_pass, *s_home_pass_val;
 static lv_obj_t *s_home_restart;
 static lv_obj_t *s_home_face;   /* Watch face */
@@ -470,7 +487,7 @@ static void set_text(lv_obj_t *l, const char *text)
         muse_text_has_cjk(text)) {
         lv_obj_set_style_text_font(l, want, 0);
         /* 1.06: the label height was fixed for the creation font
-         * (Montserrat16, ~19 px); The 20 px CJK font needs its 24 px line or
+         * (Montserrat16, ~19 px); CJK20 needs its 24 px line or
          * glyphs clip top/bottom (settings value column mosaic,
          * e.g. the connected-state value). */
         lv_obj_set_height(l, lv_font_get_line_height(want));
@@ -590,16 +607,78 @@ static int wheel_center_y(void)
  * picked out by the fixed capsule band + pointer (page()). */
 static lv_obj_t *s_wheel_seated;   /* item nearest the band, for the detent tick */
 static bool s_wheel_tick_arm;      /* a scroll event is applying: crossings tick */
+static bool s_wheel_in_scroll;     /* finger/snap scroll applying: no pad relayout mid-scroll */
+/* 1.0.17 (ning: 1.0.16 snap fix landed but fast swipes still froze;
+ * no auto-restart -- smooth, stable, no reboot): port the badge's
+ * proven 0.21/0.22/0.23 root fixes whole, plus intent-only
+ * scroll-end. GitHub LVGL reference: examples/scroll
+ * lv_example_scroll_7 guards its scroll callback with an
+ * update_scroll_running reentry flag because lv_obj_scroll_by
+ * re-triggers it; issue #4289 documents container style opa
+ * forcing a draw layer (alloc+blend) every refresh. Here:
+ * (1) wheel_apply reentry only marks a pending rerun, capped 3;
+ * (2) pad relayout only when seated row/page changed since the
+ * last settle, never mid-scroll/mid-snap; (3) opacity on leaf
+ * children, not the row container (no draw layer); (4)
+ * SCROLL_END records intent only -- target maths and pad settle
+ * run in the 16 ms timer, never inside the callback LVGL may
+ * emit while iterating its anim list; (5) duplicate scroll
+ * events at an unchanged scroll_y are coalesced. */
+static bool s_wheel_applying;
+static bool s_wheel_apply_pending;
+static lv_obj_t *s_wheel_apply_list;
+static lv_obj_t *s_wheel_pad_seated;
+static lv_obj_t *s_wheel_pad_list;
+static bool s_wheel_snap_active;
+static unsigned s_wheel_rerun_capped;
+static unsigned s_wheel_scroll_events;
+
+static bool wheel_finger_down(void)
+{
+    lv_indev_t *indev = lv_indev_active();
+    return indev && lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED;
+}
 
 static void wheel_tick(void)
 {
     /* Quiet during calls/speech/listening: the tick must never
      * interleave with reply audio on the speaker DMA. */
+    if (muse_ui_settings_close_drag()) {
+        return;   /* push-up to close is not a list detent */
+    }
     muse_mode_t m = muse_state_mode(NULL);
     if (m == MUSE_MODE_SPEAKING || m == MUSE_MODE_LISTENING || muse_voice_in_call()) {
         return;
     }
     muse_audio_tick();
+}
+
+/* 1.37 (ning): chord arc from the circle itself. A row at mid-height `mid_y`
+ * is inset so its content stays inside the chord at that height, keeping
+ * LIST_EDGE_REF off the glass at the widest point (wheel_center_y) and
+ * pulling in smoothly toward the top and bottom of the round screen. Inset
+ * is quantised to 4 px buckets so a relayout happens per bucket, not per
+ * pixel. Flat panels keep the old tier table. */
+static int wheel_arc_inset(int mid_y)
+{
+    int dy = mid_y - muse_board->height / 2;
+    if (dy < 0) dy = -dy;
+    if (!muse_board->round) {
+        int tier = (dy + (s_row_h + s_gap) / 2) / (s_row_h + s_gap);
+        if (tier > 3) tier = 3;
+        static const int TI[4] = { 0, 16, 64, 136 };
+        return TI[tier];
+    }
+    int half = (muse_board->width < muse_board->height ? muse_board->width : muse_board->height) / 2;
+    double rin = (double)half - (double)s_list_edge;
+    double inside = rin * rin - (double)dy * (double)dy;
+    int allow = inside > 0 ? (int)(2.0 * sqrt(inside)) : 0;
+    int min_w = s_row_h * 2;
+    if (allow > s_list_w) allow = s_list_w;
+    if (allow < min_w) allow = min_w;
+    int inset = (s_list_w - allow) / 2;
+    if (inset < 0) inset = 0;
+    return (inset / 4) * 4;
 }
 
 static void wheel_apply_item(lv_obj_t *item, lv_obj_t **best, int *best_dy)
@@ -613,16 +692,41 @@ static void wheel_apply_item(lv_obj_t *item, lv_obj_t **best, int *best_dy)
     int tier = (abs(dy) + (s_row_h + s_gap) / 2) / (s_row_h + s_gap);
     if (tier > 3) tier = 3;
     static const lv_opa_t tier_opa[4] = { LV_OPA_COVER, 205, 150, 100 };
-    if (lv_obj_get_style_opa(item, 0) != tier_opa[tier]) {
-        lv_obj_set_style_opa(item, tier_opa[tier], 0);
-        /* 1.18 (ning): left-aligned rows inset by the circle's chord
-         * at their tier -- centre rows use the full width, rows near
-         * the top/bottom curve step in. Set only on a tier change
-         * (this branch), never per scroll frame, so no layout thrash. */
-        static const int tier_inset[4] = { 0, 10, 44, 96 };
-        if (!lv_obj_check_type(item, &lv_label_class)) {
-            lv_obj_set_style_pad_hor(item, s_pad + tier_inset[tier], 0);
+    /* 1.0.17 leaf fade (badge 0.22): container opa = draw layer
+     * per row per refresh; fade children instead, same look. */
+    {
+        uint32_t nc = lv_obj_get_child_count(item);
+        if (lv_obj_get_style_opa(item, 0) != LV_OPA_COVER) {
+            lv_obj_set_style_opa(item, LV_OPA_COVER, 0);
         }
+        if (nc == 0) {
+            if (lv_obj_get_style_opa(item, 0) != tier_opa[tier]) {
+                lv_obj_set_style_opa(item, tier_opa[tier], 0);
+                lv_obj_invalidate(lv_screen_active());   /* 1.39 whole-frame present */
+            }
+        } else if (lv_obj_get_style_opa(lv_obj_get_child(item, 0), 0) != tier_opa[tier]) {
+            for (uint32_t i = 0; i < nc; i++) {
+                lv_obj_set_style_opa(lv_obj_get_child(item, i), tier_opa[tier], 0);
+            }
+            lv_obj_invalidate(lv_screen_active());   /* 1.39 whole-frame present */
+        }
+    }
+    /* 1.37/1.39: geometric chord inset (wheel_arc_inset). While the finger or
+     * the fling is moving the list the pad is applied by wheel_arc_timer on
+     * its own 16 ms tick instead of here (nothing relayouts inside a scroll
+     * callback); this path settles every mismatched row whenever the list is
+     * at rest -- the old seated-change gate could leave rows at a mid-slide
+     * inset forever, which is what scrambled the Control Centre after a
+     * pull-down. A pad change marks the WHOLE screen dirty: the overlay
+     * presents whole frames, so a row-sized invalidate redrew into one
+     * buffer only and left stale pixels of the avatar in the other (the
+     * stripes seen through the band). */
+    int inset = wheel_arc_inset((a.y1 + a.y2) / 2);
+    if (!s_wheel_in_scroll && !wheel_finger_down() && !s_wheel_snap_active &&
+        !lv_obj_check_type(item, &lv_label_class) &&
+        lv_obj_get_style_pad_left(item, 0) != s_pad + inset) {
+        lv_obj_set_style_pad_hor(item, s_pad + inset, 0);
+        lv_obj_invalidate(lv_screen_active());
     }
     if (!lv_obj_check_type(item, &lv_label_class) && abs(dy) < abs(*best_dy)) {
         *best = item;
@@ -656,21 +760,104 @@ static void wheel_walk(lv_obj_t *parent, lv_obj_t **best, int *best_dy)
     }
 }
 
+static lv_obj_t *wheel_list_of(lv_obj_t *p);
+/* 1.37: live arc while scrolling/flinging: a 16 ms LVGL timer walks the
+ * visible rows of the current page and moves each one's pad to its chord
+ * inset, invalidating the row so the move leaves no stale pixels (the
+ * scroll callback itself never relayouts). */
+static void wheel_arc_walk(lv_obj_t *parent)
+{
+    uint32_t n = lv_obj_get_child_count(parent);
+    for (uint32_t i = 0; i < n; i++) {
+        lv_obj_t *child = lv_obj_get_child(parent, i);
+        if (lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN) || lv_obj_get_height(child) < 8) {
+            continue;
+        }
+        if (wheel_is_column(child)) {
+            wheel_arc_walk(child);
+            continue;
+        }
+        if (lv_obj_check_type(child, &lv_label_class)) {
+            continue;
+        }
+        lv_area_t a;
+        lv_obj_get_coords(child, &a);
+        if (a.y2 < 0 || a.y1 > muse_board->height) {
+            continue;
+        }
+        int inset = wheel_arc_inset((a.y1 + a.y2) / 2);
+        if (lv_obj_get_style_pad_left(child, 0) != s_pad + inset) {
+            lv_obj_set_style_pad_hor(child, s_pad + inset, 0);
+            /* 1.39: whole-screen dirty -- row-sized dirty areas left stale
+             * buffer pixels under the whole-frame present (stripes). */
+            lv_obj_invalidate(lv_screen_active());
+        }
+    }
+}
+
+static void wheel_arc_timer(lv_timer_t *t)
+{
+    (void)t;
+    if (!wheel_on() || !s_current) {
+        return;
+    }
+    /* 1.39: never touch the rows while the overlay is being pulled down or
+     * settled -- the rows are mid-slide then, their coords mean nothing, and
+     * the frame loop is frozen for the slide's one whole render. */
+    if (muse_ui_settings_sliding()) {
+        return;
+    }
+    if (!(wheel_finger_down() || s_wheel_snap_active || s_wheel_in_scroll)) {
+        return;
+    }
+    lv_obj_t *list = wheel_list_of(s_current);
+    if (list) {
+        wheel_arc_walk(list);
+    }
+}
+
 static void wheel_apply(lv_obj_t *list)
 {
     if (!list || !wheel_on()) {
         return;
     }
-    lv_obj_t *best = NULL;
-    int best_dy = 1 << 28;
-    wheel_walk(list, &best, &best_dy);
-    if (best && best != s_wheel_seated) {
-        bool crossing = s_wheel_seated != NULL && s_wheel_tick_arm;
-        s_wheel_seated = best;
-        if (crossing) {
-            wheel_tick();   /* one detent "da" per item crossed */
+    if (s_wheel_applying) {
+        s_wheel_apply_pending = true;   /* rerun capped below */
+        return;
+    }
+    s_wheel_applying = true;
+    for (int rerun = 0;; rerun++) {
+        s_wheel_apply_pending = false;
+        s_wheel_apply_list = list;
+        bool seated_changed = false;
+        lv_obj_t *best = NULL;
+        int best_dy = 1 << 28;
+        wheel_walk(list, &best, &best_dy);
+        if (best && best != s_wheel_seated) {
+            bool crossing = s_wheel_seated != NULL && s_wheel_tick_arm;
+            s_wheel_seated = best;
+            seated_changed = true;
+            if (crossing) {
+                wheel_tick();   /* one detent "da" per item crossed */
+            }
+        }
+        if (!s_wheel_in_scroll && !wheel_finger_down() && !s_wheel_snap_active) {
+            s_wheel_pad_seated = s_wheel_seated;   /* pad settle done */
+            s_wheel_pad_list = list;
+        }
+        if (!s_wheel_apply_pending &&
+            !(seated_changed && !s_wheel_in_scroll && !wheel_finger_down() &&
+              !s_wheel_snap_active)) {
+            break;
+        }
+        if (rerun >= 3) {
+            s_wheel_rerun_capped++;
+            ESP_LOGW("muse_settings_ui",
+                     "1.0.17 wheel_apply rerun capped (pad/scroll reentry loop cut)");
+            break;
         }
     }
+    s_wheel_applying = false;
 }
 
 static lv_obj_t *s_wheel_best;
@@ -701,38 +888,236 @@ static void wheel_snap_walk(lv_obj_t *parent)
     }
 }
 
-static void wheel_snap(lv_obj_t *list, bool anim)
+static lv_obj_t *wheel_list_of(lv_obj_t *p);
+
+/* Nearest-row seat target for `list`, clamped to the scroll range. */
+static int wheel_snap_target(lv_obj_t *list, int *target_out)
 {
-    if (!list || !wheel_on() || s_nav_claimed) {
-        return;
-    }
     s_wheel_best = NULL;
     s_wheel_best_dy = 1 << 28;
     wheel_snap_walk(list);
-    if (!s_wheel_best || abs(s_wheel_best_dy) <= 2) {
-        wheel_apply(list);
-        return;
-    }
     int y = lv_obj_get_scroll_y(list);
-    int target = y + s_wheel_best_dy;
+    int target = y + (s_wheel_best ? s_wheel_best_dy : 0);
     int max_y = y + lv_obj_get_scroll_bottom(list);
     if (target < 0) target = 0;
     if (target > max_y) target = max_y;
-    if (abs(target - y) > 2) {
-        lv_obj_scroll_to_y(list, target, anim ? LV_ANIM_ON : LV_ANIM_OFF);
+    *target_out = target;
+    return y;
+}
+
+/* 1.0.16 (ning: sliding the control centre froze several times,
+ * power-cycle to recover): NO lv_anim snap, and nothing scrolls
+ * from inside a scroll callback. The old on_wheel_scroll_end
+ * started an LV_ANIM_ON snap in-callback; LVGL emits SCROLL_END
+ * from the scroll anim's deleted_cb while iterating its anim
+ * list (lv_obj_scroll.c scroll_end_cb), the snap anim's scroll
+ * events re-entered wheel_apply, and its pad relayout could
+ * re-emit scroll events -- the LVGL task spun holding the
+ * display lock. Same root cause the badge proved (its 0.21
+ * bounded timer; 360 s of fast swipes, zero freezes). Here
+ * scroll-end only records intent; an independent 16 ms lv_timer
+ * steps LV_ANIM_OFF ease-out, hard-bounded (25 steps / 400 ms),
+ * reentry-guarded, cancelled the moment a finger touches or the
+ * page changes; during stepping our own scroll events are
+ * swallowed (no apply, no tick) and pads settle once at the end. */
+static lv_timer_t *s_snap_timer;
+static lv_obj_t *s_snap_list;
+static lv_obj_t *s_snap_pending;   /* 1.0.17: scroll-end intent only */
+static bool s_snap_stepping;
+static int s_snap_steps;
+static int s_snap_target;   /* 1.0.30: seat (or fling end) fixed at arm */
+/* 1.0.29: fling inertia — finger scroll velocity (px/ms) sampled in
+ * on_wheel_scroll and carried once into the snap timer at release. */
+static float s_wheel_vel;
+static float s_snap_fling;
+static int s_wheel_last_y;
+static int64_t s_wheel_last_us;
+static int64_t s_snap_deadline_us;
+
+static void wheel_snap_cancel(const char *why)
+{
+    if (s_snap_list) {
+        ESP_LOGI("muse_settings_ui", "1.0.17 snap cancelled (%s) steps=%d",
+                 why, s_snap_steps);
     }
-    wheel_apply(list);
+    s_snap_list = NULL;
+    s_snap_pending = NULL;
+    s_snap_steps = 0;
+    s_wheel_snap_active = false;
+    if (s_snap_timer) {
+        lv_timer_pause(s_snap_timer);
+    }
+}
+
+static void wheel_snap_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (s_snap_stepping) {
+        return;
+    }
+    if (s_snap_pending && !s_snap_list) {
+        /* Arm here, in the timer -- never in SCROLL_END. */
+        lv_obj_t *list = s_snap_pending;
+        s_snap_pending = NULL;
+        if (!wheel_on() || s_nav_claimed || wheel_finger_down() ||
+            !s_current || wheel_list_of(s_current) != list) {
+            if (s_snap_timer) lv_timer_pause(s_snap_timer);
+            return;
+        }
+        int target;
+        int y = wheel_snap_target(list, &target);
+        /* 1.0.29: a vigorous flick glides on past the nearest row (ease-out to
+         * a target several rows away); a gentle slide just seats the nearest
+         * row, one step at a time. */
+        float v = s_snap_fling;
+        s_snap_fling = 0.0f;
+        float mag = v < 0 ? -v : v;
+        if (s_wheel_best && mag > 0.7f) {
+            float pitch = (float)(s_row_h + s_gap);
+            int extra = (int)((mag - 0.7f) * 150.0f / pitch + 0.5f);
+            if (extra > 5) extra = 5;
+            if (v < 0) extra = -extra;
+            if (extra) {
+                int max_y = y + lv_obj_get_scroll_bottom(list);
+                target += extra * (s_row_h + s_gap);
+                if (target < 0) target = 0;
+                if (target > max_y) target = max_y;
+            }
+        }
+        if (!s_wheel_best || abs(target - y) <= 2) {
+            wheel_apply(list);
+            if (s_snap_timer) lv_timer_pause(s_snap_timer);
+            return;
+        }
+        s_snap_list = list;
+        s_snap_steps = 0;
+        s_snap_target = target;   /* 1.0.30: the fling end, kept for every step */
+        s_wheel_snap_active = true;   /* no pad settle mid-snap */
+        s_snap_deadline_us = esp_timer_get_time() + 400000;
+    }
+    lv_obj_t *list = s_snap_list;
+    if (!list) {
+        if (s_snap_timer) lv_timer_pause(s_snap_timer);
+        return;
+    }
+    if (wheel_finger_down()) {
+        wheel_snap_cancel("finger");
+        return;
+    }
+    if (!s_current || wheel_list_of(s_current) != list || s_nav_claimed) {
+        wheel_snap_cancel("page changed");
+        return;
+    }
+    int target = s_snap_target;
+    int y = lv_obj_get_scroll_y(list);
+    int dy = target - y;
+    bool done = abs(dy) <= 2 || s_snap_steps >= 25 ||
+                esp_timer_get_time() > s_snap_deadline_us;
+    if (!done) {
+        int step = dy / 3;                 /* ease-out */
+        if (step == 0) step = dy > 0 ? 1 : -1;
+        s_snap_stepping = true;
+        s_wheel_in_scroll = true;          /* opacity only, no pads */
+        lv_obj_scroll_to_y(list, y + step, LV_ANIM_OFF);
+        s_wheel_in_scroll = false;
+        s_snap_stepping = false;
+        s_snap_steps++;
+        /* 1.0.33: ticks follow the glide — a row crossing the band sounds
+         * while the fling coasts, so the detent "da" keeps pace with the
+         * visible motion (bunched at full speed, spreading as it eases out). */
+        s_wheel_tick_arm = true;
+        wheel_apply(list);                 /* seated/opacity follow */
+        s_wheel_tick_arm = false;
+        return;
+    }
+    if (abs(dy) > 2) {                     /* hard cutoff: seat now */
+        s_snap_stepping = true;
+        s_wheel_in_scroll = true;
+        lv_obj_scroll_to_y(list, target, LV_ANIM_OFF);
+        s_wheel_in_scroll = false;
+        s_snap_stepping = false;
+    }
+    ESP_LOGI("muse_settings_ui",
+             "1.0.17 snap done steps=%d dy=%d scroll_events=%u rerun_capped=%u",
+             s_snap_steps, dy, s_wheel_scroll_events, s_wheel_rerun_capped);
+    s_snap_list = NULL;
+    s_snap_steps = 0;
+    s_wheel_snap_active = false;   /* final apply settles pads */
+    if (s_snap_timer) {
+        lv_timer_pause(s_snap_timer);
+    }
+    s_wheel_tick_arm = true;       /* 1.0.33: last row arriving ticks too */
+    wheel_apply(list);                     /* the one pad settle */
+    s_wheel_tick_arm = false;
+}
+
+static void wheel_snap_arm(lv_obj_t *list)
+{
+    /* 1.0.17 intent only: record and wake the timer. No walk, no
+     * target maths, no layout, no scroll in the caller (which may
+     * be SCROLL_END inside LVGL's anim-list iteration). */
+    if (!list || !wheel_on() || s_nav_claimed) {
+        return;
+    }
+    s_snap_pending = list;
+    if (!s_snap_timer) {
+        s_snap_timer = lv_timer_create(wheel_snap_timer_cb, 16, NULL);
+    }
+    lv_timer_resume(s_snap_timer);
+    lv_timer_ready(s_snap_timer);
+}
+
+static void wheel_snap(lv_obj_t *list, bool anim)
+{
+    (void)anim;   /* never lv_anim-snap */
+    wheel_snap_arm(list);
 }
 
 static void on_wheel_scroll(lv_event_t *e)
 {
-    s_wheel_tick_arm = true;
-    wheel_apply(lv_event_get_target(e));
+    if (s_snap_stepping) {
+        return;   /* our own snap step: timer applies after, no reentry */
+    }
+    lv_obj_t *list = lv_event_get_target(e);
+    static lv_obj_t *s_last_scroll_list;
+    static int s_last_scroll_y;
+    int y = lv_obj_get_scroll_y(list);
+    if (list == s_last_scroll_list && y == s_last_scroll_y && !s_snap_list) {
+        return;   /* duplicate event at same position: coalesced */
+    }
+    s_last_scroll_list = list;
+    s_last_scroll_y = y;
+    s_wheel_scroll_events++;
+    if (wheel_finger_down()) {
+        int64_t now_us = esp_timer_get_time();
+        if (s_wheel_last_us && now_us > s_wheel_last_us) {
+            float v = (float)(y - s_wheel_last_y) * 1000.0f / (float)(now_us - s_wheel_last_us);
+            if (v > 6.0f) v = 6.0f;
+            if (v < -6.0f) v = -6.0f;
+            s_wheel_vel = s_wheel_vel * 0.4f + v * 0.6f;
+        }
+        s_wheel_last_y = y;
+        s_wheel_last_us = now_us;
+    }
+    if (wheel_finger_down() && s_snap_list) {
+        wheel_snap_cancel("finger scroll");
+    }
+    s_wheel_tick_arm = wheel_finger_down();
+    s_wheel_in_scroll = true;
+    wheel_apply(list);
+    s_wheel_in_scroll = false;
     s_wheel_tick_arm = false;
 }
 
 static void on_wheel_scroll_end(lv_event_t *e)
 {
+    if (s_snap_stepping) {
+        return;   /* our own snap step emitted this: never re-arm inside it */
+    }
+    /* Intent only -- the 16 ms timer does the work. */
+    s_snap_fling = s_wheel_vel;
+    s_wheel_vel = 0.0f;
+    s_wheel_last_us = 0;
     wheel_snap(lv_event_get_target(e), true);
 }
 
@@ -759,11 +1144,48 @@ static lv_obj_t *wheel_list_of(lv_obj_t *p)
  * empty. The top/bottom padding still lets the first/last item be
  * slid into the band. First row centre lands ~118 px down (the
  * approved 466 preview), title above it. */
+/* 1.0.33: trailing note labels (home's IP address, about hint) follow the
+ * last row but are never a seat. page() sized pad_bottom for the last row
+ * alone, so at the very bottom of the scroll the band centred the note and
+ * the row above it ("Developer") stopped half a band high. Add the visible
+ * trailing-label height (+ one row gap each) to pad_bottom so the last real
+ * row lands dead centre in the band. */
+static void wheel_tail_pad(lv_obj_t *list)
+{
+    if (!list || !wheel_on()) {
+        return;
+    }
+    uint32_t n = lv_obj_get_child_count(list);
+    int tail = 0;
+    for (int i = (int)n - 1; i >= 0; i--) {
+        lv_obj_t *ch = lv_obj_get_child(list, (uint32_t)i);
+        if (lv_obj_has_flag(ch, LV_OBJ_FLAG_HIDDEN)) {
+            continue;
+        }
+        if (!lv_obj_check_type(ch, &lv_label_class)) {
+            break;
+        }
+        tail += lv_obj_get_height(ch) + s_gap;
+    }
+    lv_area_t la;
+    lv_obj_get_coords(list, &la);
+    int list_top = la.y1;
+    int center_local = wheel_center_y() - list_top;
+    int base = (muse_board->height - list_top) - center_local - s_row_h / 2;
+    if (base < 0) base = 0;
+    int want = base + tail;
+    if (lv_obj_get_style_pad_bottom(list, 0) != want) {
+        lv_obj_set_style_pad_bottom(list, want, 0);
+        lv_obj_update_layout(list);
+    }
+}
+
 static void wheel_initial(lv_obj_t *p)
 {
     lv_obj_t *list = wheel_list_of(p);
     if (list && wheel_on()) {
         lv_obj_update_layout(list);
+        wheel_tail_pad(list);
         int pad_top = lv_obj_get_style_pad_top(list, 0);
         int first_center_at0 = s_list_top + pad_top + s_row_h / 2;
         int scroll = first_center_at0 - 118;
@@ -854,7 +1276,20 @@ static lv_obj_t *page(lv_obj_t *tile, const char *title, bool back, lv_obj_t **l
     if (back) {
         label(hit, tf, COLOR_ACCENT, LV_SYMBOL_LEFT);
     }
-    label(hit, tf, COLOR_ACCENT, title);
+    {
+        /* 1.0.28: the page title (控制中心 etc.) reads a touch larger than the
+         * rows below. Chinese labels all share the 20 px CJK font label font
+         * regardless of the requested size, so scale the title 1.2x. */
+        lv_obj_t *t_lbl = label(hit, tf, COLOR_ACCENT, title);
+        lv_obj_set_style_transform_scale_x(t_lbl, 307, 0);   /* 256 * 1.2 */
+        lv_obj_set_style_transform_scale_y(t_lbl, 307, 0);
+        /* 1.40 (ning): a back-arrow page scaled the title around its centre,
+         * so it grew 10 % of its width to the LEFT and overlapped the
+         * chevron ("3D打印机选项" photo). On back pages anchor the scale at
+         * the left edge (grows right only); the main title stays centred. */
+        lv_obj_set_style_transform_pivot_x(t_lbl, back ? 0 : lv_pct(50), 0);
+        lv_obj_set_style_transform_pivot_y(t_lbl, lv_pct(50), 0);
+    }
 #else
     char text[64];
     snprintf(text, sizeof(text), "%s%s", back ? LV_SYMBOL_LEFT " " : "", T(title));
@@ -926,7 +1361,8 @@ static lv_obj_t *page(lv_obj_t *tile, const char *title, bool back, lv_obj_t **l
         lv_obj_set_style_border_opa(band, 170, 0);
         lv_obj_remove_flag(band, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_t *ptr = label(p, &lv_font_montserrat_20, 0xffd166, LV_SYMBOL_RIGHT);
-        lv_obj_align(ptr, LV_ALIGN_LEFT_MID, (muse_board->width - s_list_w) / 2 - 30, 0);
+        /* 1.36 (ning): hug the screen edge (was 38 px in on the 466) */
+        lv_obj_align(ptr, LV_ALIGN_LEFT_MID, 10, 0);
         lv_obj_remove_flag(ptr, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     }
 #endif
@@ -981,7 +1417,7 @@ static void center_caps(lv_obj_t *l, int track)
 {
     const lv_font_t *font = lv_obj_get_style_text_font(l, 0);
     lv_font_glyph_dsc_t g;
-    /* v56: Chinese rows draw in the 16 px CJK font (its line
+    /* v56: Chinese rows draw in the 16 px CJK font (CJK font line
      * height 19, Noto was 31), not s_font_label. Centre on the
      * ink of a CJK glyph in the font actually used, not 'H' in a
      * fallback, or the row sits several px low (ning, v55). */
@@ -1787,7 +2223,9 @@ static void open_page(const page_t *page)
     if (fresh) {
         wheel_initial(*page->obj);
     } else {
-        wheel_apply(wheel_list_of(*page->obj));
+        lv_obj_t *kept = wheel_list_of(*page->obj);
+        wheel_tail_pad(kept);   /* 1.0.33: dev row may have toggled, note text may differ */
+        wheel_apply(kept);
     }
 #endif
     muse_settings_ui_tick(true);
@@ -2982,6 +3420,7 @@ static void tick_sleep(void);
 #if CONFIG_MUSE_BAMBU175
 static void display175_rows(lv_obj_t *list);   /* 1.16: rotation/clock rows, defined with the 175 pages */
 static const char *clock_style_name(int style);
+static void night_time_show(lv_obj_t *v, int mins);   /* 1.35: Night sleep time label */
 static const char *notify_time_name(int secs);
 #endif
 #if CONFIG_MUSE_ROTATE175
@@ -3082,6 +3521,12 @@ static void tick_sleep(void)
      * from the Rotation / Clock style sub-pages. */
     if (s_clock_style_val) {
         set_text(s_clock_style_val, clock_style_name(muse_ui_clock175_style()));
+    }
+    if (s_night_start_val) {
+        night_time_show(s_night_start_val, muse_settings_night_start_min());
+    }
+    if (s_night_end_val) {
+        night_time_show(s_night_end_val, muse_settings_night_end_min());
     }
     if (s_notify_val) {
         set_text(s_notify_val, notify_time_name(muse_settings_notify_s()));
@@ -3598,6 +4043,11 @@ static void sync_dev_row(void)
 {
     if (s_home_dev && lv_obj_has_flag(s_home_dev, LV_OBJ_FLAG_HIDDEN) == muse_settings_developer()) {
         lv_obj_set_flag(s_home_dev, LV_OBJ_FLAG_HIDDEN, !muse_settings_developer());
+#if CONFIG_MUSE_BAMBU175
+        if (!s_wheel_snap_active && !s_wheel_in_scroll && s_home) {
+            wheel_tail_pad(wheel_list_of(s_home));   /* 1.0.33: last row changed */
+        }
+#endif
     }
 }
 
@@ -3895,6 +4345,7 @@ static void forget_controls(lv_obj_t *p)
         memset(s_chg_rows, 0, sizeof(s_chg_rows));
 #if CONFIG_MUSE_BAMBU175
         s_clock_style_val = NULL;
+        s_night_start_val = s_night_end_val = NULL;
 #endif
 #if CONFIG_MUSE_ROTATE175
         s_rotate_mode_val = NULL;
@@ -4540,17 +4991,13 @@ static void on_clock_sw(lv_event_t *e)
 }
 static const char *clock_style_name(int style)
 {
-    return style == 2 ? "\xe7\x82\xb9\xe9\x98\xb5"   /* 点阵: dot-matrix face */
-                      : "\xe7\xae\x80\xe7\xba\xa6";   /* 简约: the original minimal face */
+    return style == 2 ? "\xe7\x82\xb9\xe9\x98\xb5"   /* 点阵 */
+           : style == 1 ? "\xe5\xa4\xa9\xe6\xb0\x94"   /* 天气 */
+                        : "\xe6\x9b\x9c\xe7\x99\xbd";   /* 曜白 */
 }
 static void on_clock_plug_sw(lv_event_t *e)
 {
     muse_ui_clock175_set_plugged_always(
-        lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
-}
-static void on_clock_dtbat_sw(lv_event_t *e)
-{
-    muse_ui_clock175_set_battery_double_tap(
         lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 /* v46 (ning): tapping Clock style opens a picker page listing the
@@ -4560,12 +5007,9 @@ static void tick_clock_style(void)
 {
     if (!s_clockp) return;
     int cur = muse_ui_clock175_style();
-    static const int STYLES[2] = { 0, 2 };   /* minimal + dot-matrix */
-    for (int k = 0; k < 2; k++) {
-        int i = STYLES[k];
+    for (int i = 0; i < 3; i++)
         if (s_clock_checks[i])
             set_text(s_clock_checks[i], i == cur ? LV_SYMBOL_OK : "");
-    }
     if (s_clock_style_val)
         set_text(s_clock_style_val, clock_style_name(cur));
 }
@@ -4579,17 +5023,25 @@ static void on_clock_style_choice(lv_event_t *e)
 /* v48's magnetic snap + elastic stretch for this picker is
  * superseded by the 1.16 wheel in page() (centre band, scale/fade,
  * snap on release), which now covers this page like every list. */
+static void on_fest_preview_choice(lv_event_t *e)
+{
+    (void)e;
+    muse_ui_clock175_fest_preview();
+}
 static void build_clock_style_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
     s_clockp = page(tile, "Clock style", true, &list);
-    static const int STYLES[2] = { 0, 2 };   /* minimal + dot-matrix */
-    for (int k = 0; k < 2; k++) {
-        int i = STYLES[k];
+    for (int i = 0; i < 3; i++) {
         row(list, NULL, clock_style_name(i), &s_clock_checks[i],
             on_clock_style_choice, (void *)(intptr_t)i);
         lv_obj_set_style_text_color(s_clock_checks[i], lv_color_hex(COLOR_ACCENT), 0);
     }
+    /* 1.28 (ning): festival is automatic on the day, not a style.
+     * This row only previews the next festival image; it does not
+     * change the picked face. */
+    row(list, NULL, "\xe8\x8a\x82\xe6\x97\xa5\xe9\xa2\x84\xe8\xa7\x88",  /* 节日预览 */
+        &s_clock_checks[3], on_fest_preview_choice, NULL);
     tick_clock_style();
 }
 /* 1.16: opened from Display, so back returns there, not home. */
@@ -4685,23 +5137,116 @@ static void build_printer175_page(lv_obj_t *tile)
 }
 static const page_t PRINTER175 = { &s_printerp, build_printer175_page, NULL };
 
-/* Push card time on screen (ning): one row, tap cycles
- * 30 s -> 1 min -> 2 min; the card chirps for the same span.
- * Values go through the menu table like the timeout choices. */
+/* Push card time on screen (ning, 1.31): one row, tap cycles
+ * 30 s -> 1 min -> 2 min -> 5 min -> Always; the card chirps
+ * for the same span (Always chirps 60 s at most, then the card
+ * stays up in silence until tapped). Names go through the menu
+ * table like the timeout choices ("Always" is already there). */
 static const char *notify_time_name(int secs)
 {
-    return secs >= 120 ? "2 minutes" : secs >= 60 ? "1 minute" : "30 seconds";
+    switch (secs) {
+    case 30: return "30 seconds";
+    case 120: return "2 minutes";
+    case 300: return "5 minutes";
+    case MUSE_NOTIFY_FOREVER_S: return "Always";
+    default: return "1 minute";   /* 60, and anything unexpected */
+    }
 }
 static void on_notify_time_cycle(lv_event_t *e)
 {
     (void)e;
-    int cur = muse_settings_notify_s();
-    int next = cur >= 120 ? 30 : cur >= 60 ? 120 : 60;
+    int next = muse_notify_next(muse_settings_notify_s());
     muse_settings_set_notify_s(next);
     if (s_notify_val) {
         set_text(s_notify_val, notify_time_name(next));
     }
 }
+
+#if CONFIG_MUSE_BAMBU175
+/* 1.35: Display > Night sleep: an on/off switch and the two ends of the
+ * window, each a -/+ stepper in 30-minute steps (a card row like the
+ * vibration strength stepper). Start and end never land on the same
+ * minute, so enabling it is never silently a zero-length window. */
+static void night_time_show(lv_obj_t *v, int mins)
+{
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%02d:%02d", (mins / 60) % 24, mins % 60);
+    set_text(v, buf);
+}
+
+static void on_night_start_step(lv_event_t *e);
+static void on_night_end_step(lv_event_t *e);
+
+static lv_obj_t *night_step_btn(lv_obj_t *parent, const char *sym, lv_event_cb_t cb, intptr_t d)
+{
+    lv_obj_t *b = lv_button_create(parent);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, s_row_h - 16, s_row_h - 16);
+    lv_obj_set_style_radius(b, s_radius / 2 + 2, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x3a3358), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(COLOR_CARD_PRESSED), LV_STATE_PRESSED);
+    lv_obj_t *l = label(b, s_font_label, COLOR_TEXT, sym);
+    lv_obj_center(l);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void *)d);
+    return b;
+}
+
+static lv_obj_t *night_time_row(lv_obj_t *list, const char *text, int mins, lv_obj_t **value_out,
+                                lv_event_cb_t cb)
+{
+    lv_obj_t *c = card(list, false);
+    lv_obj_t *t = label(c, stacked_rows() ? &lv_font_montserrat_16 : s_font_label, COLOR_TEXT, text);
+    lv_obj_remove_flag(t, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_flex_grow(t, 1);
+    lv_obj_t *v = label(c, s_font_label, COLOR_ACCENT, "");
+    lv_obj_remove_flag(v, LV_OBJ_FLAG_CLICKABLE);
+    night_time_show(v, mins);
+    *value_out = v;
+    night_step_btn(c, LV_SYMBOL_MINUS, cb, -1);
+    night_step_btn(c, LV_SYMBOL_PLUS, cb, 1);
+    return c;
+}
+
+static void night_time_step(int which, int delta)
+{
+    int cur = which ? muse_settings_night_end_min() : muse_settings_night_start_min();
+    int other = which ? muse_settings_night_start_min() : muse_settings_night_end_min();
+    int next = ((cur + delta * 30) % 1440 + 1440) % 1440;
+    if (next == other) {
+        next = ((next + delta * 30) % 1440 + 1440) % 1440;
+    }
+    if (which) {
+        muse_settings_set_night_end_min(next);
+    } else {
+        muse_settings_set_night_start_min(next);
+    }
+    lv_obj_t *v = which ? s_night_end_val : s_night_start_val;
+    if (v) {
+        night_time_show(v, next);
+    }
+    ESP_LOGI("muse_settings_ui", "night sleep window %02d:%02d-%02d:%02d",
+             muse_settings_night_start_min() / 60, muse_settings_night_start_min() % 60,
+             muse_settings_night_end_min() / 60, muse_settings_night_end_min() % 60);
+}
+
+static void on_night_start_step(lv_event_t *e)
+{
+    night_time_step(0, (int)(intptr_t)lv_event_get_user_data(e));
+}
+
+static void on_night_end_step(lv_event_t *e)
+{
+    night_time_step(1, (int)(intptr_t)lv_event_get_user_data(e));
+}
+
+static void on_night_sw(lv_event_t *e)
+{
+    bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    muse_settings_set_night_sleep(on);
+    ESP_LOGI("muse_settings_ui", "night sleep %s", on ? "on" : "off");
+}
+#endif
 
 /* 1.16: the Display page's 175 rows (see build_sleep_page). */
 static void display175_rows(lv_obj_t *list)
@@ -4714,8 +5259,14 @@ static void display175_rows(lv_obj_t *list)
     set_text(s_clock_style_val, clock_style_name(muse_ui_clock175_style()));
     switch_row_icon(list, LV_SYMBOL_EYE_CLOSE, "Screen clock", muse_ui_clock175_enabled(), on_clock_sw);
     switch_row_icon(list, LV_SYMBOL_CHARGE, "Plugged clock", muse_ui_clock175_plugged_always(), on_clock_plug_sw);
-    switch_row_icon(list, LV_SYMBOL_EYE_OPEN, "Battery double-tap", muse_ui_clock175_battery_double_tap(), on_clock_dtbat_sw);
-    note(list, "Double-tap wakes the dark screen. On battery this keeps touch scanning while dark, so standby is much shorter.");
+    /* 1.35: scheduled true sleep (dark screen, Wi-Fi off on battery) */
+    switch_row_icon(list, LV_SYMBOL_POWER, "Night sleep", muse_settings_night_sleep(), on_night_sw);
+    night_time_row(list, "Sleep at", muse_settings_night_start_min(), &s_night_start_val, on_night_start_step);
+    night_time_row(list, "Wake at", muse_settings_night_end_min(), &s_night_end_val, on_night_end_step);
+    /* 1.29: the battery double-tap switch is gone (forced low-power
+     * pause on battery); say where double-tap still works. */
+    note(list, "Double-tap wakes the screen while plugged in or while the screen clock shows. On battery the dark screen sleeps deeply; a button or a push wakes it.");
+    note(list, "Night sleep keeps the screen truly dark (no screen clock) and, on battery, drops Wi-Fi between the two times; the screen and Link come back at the wake time or when you wake it.");
     row(list, LV_SYMBOL_BELL, "Notification time", &s_notify_val, on_notify_time_cycle, NULL);
     set_text(s_notify_val, notify_time_name(muse_settings_notify_s()));
 }
@@ -4748,7 +5299,11 @@ static void build_home(lv_obj_t *tile)
      * has more than one face (shown by tick_home once the avatar face is).
      * No value: a face's name doesn't fit beside the label on a grown list. */
     s_home_face = icon_row(list, MUSE_ICON_DISPLAY, "Watch face", NULL, on_nav, (void *)&FACE);
+#if CONFIG_MUSE_PLUSH175
+    lv_obj_set_flag(s_home_face, LV_OBJ_FLAG_HIDDEN, true);   /* 1.0.2: plush only, no face picker */
+#else
     lv_obj_set_flag(s_home_face, LV_OBJ_FLAG_HIDDEN, !muse_link_face_available());
+#endif
     icon_row(list, MUSE_ICON_DISPLAY, "Display", &s_home_sleep, on_nav, (void *)&SLEEP);
 #if CONFIG_MUSE_UI_THEME
     row(list, LV_SYMBOL_IMAGE, "Appearance", &s_home_appearance, on_nav, (void *)&APPEARANCE);
@@ -4797,7 +5352,7 @@ static void build_home(lv_obj_t *tile)
 #if CONFIG_MUSE_BAMBU175
     /* 1.16: home keeps one printer entry; rotation/clock rows are on
      * Display and Wireless update is on About. */
-    row(list, LV_SYMBOL_FILE, "3D printer options", NULL, on_nav, (void *)&PRINTER175);
+    row(list, LV_SYMBOL_FILE, "3D printer options", &s_home_printer, on_nav, (void *)&PRINTER175);
 #endif
     icon_row(list, MUSE_ICON_INFO, "About", &s_home_about, on_nav, (void *)&ABOUT);
     if (muse_board->power_off) {
@@ -4834,6 +5389,10 @@ static void tick_home(void)
     muse_hatch_status(&h);
     set_text(s_home_hatch, muse_hatch_state_name(h.state));
 
+    if (s_home_printer) {
+        set_text(s_home_printer, muse_bambu175_enabled() ? "On" : "Off");
+    }
+
     muse_ble_status_t b;
     muse_ble_status(&b);
     set_text(s_home_ble, b.state == MUSE_BLE_OFF ? "Off"
@@ -4853,10 +5412,12 @@ static void tick_home(void)
         set_text(s_home_sound, "Muted");
     }
     set_text(s_home_sleep, sleep_name(muse_settings_sleep_s()));
+#if !CONFIG_MUSE_PLUSH175
     bool faces = muse_link_face_available();
     if (faces == lv_obj_has_flag(s_home_face, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_set_flag(s_home_face, LV_OBJ_FLAG_HIDDEN, !faces);
     }
+#endif
     if (s_home_pass_val) {
         set_text(s_home_pass_val, muse_passcode_on() ? "On" : "Off");
     }
@@ -4926,6 +5487,11 @@ static void tick_home(void)
     } else {
         set_text(s_about, "");
     }
+#if CONFIG_MUSE_BAMBU175
+    if (!s_wheel_snap_active && !s_wheel_in_scroll && s_home) {
+        wheel_tail_pad(wheel_list_of(s_home));   /* 1.0.33: note height changed */
+    }
+#endif
 }
 
 /* ---------- public ---------- */
@@ -4944,6 +5510,7 @@ void muse_settings_ui_build(lv_obj_t *tile)
 #endif
 #if CONFIG_MUSE_BAMBU175
     lv_timer_create(nav_drag_tick, LV_DEF_REFR_PERIOD, NULL);   /* v49 drag-back; 1.01: sample per touch read */
+    lv_timer_create(wheel_arc_timer, 16, NULL);   /* 1.37: keep the chord arc live while scrolling */
 #endif
 }
 
@@ -5132,7 +5699,11 @@ void muse_settings_ui_open(const char *name)
         if (!strcmp(name, pages[i].name)) {
             if (pages[i].page == &PASS && !muse_passcode_supported()) return;
             if (pages[i].page == &SOUND && screen_only()) return;
+#if CONFIG_MUSE_PLUSH175
+            if (pages[i].page == &FACE) return;   /* 1.0.2: no pixel/avatar picker */
+#else
             if (pages[i].page == &FACE && !muse_link_face_available()) return;
+#endif
             open_page(pages[i].page);
             return;
         }

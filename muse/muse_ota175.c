@@ -33,7 +33,7 @@ static void ota_task(void *arg)
     char host[64];
     muse_bambu175_host(host, sizeof(host));
     char url[160];
-    /* 1.16: fixed name, overwritten per release, deleted after upgrading. */
+    /* 1.16: fixed name, overwritten per release (ning), deleted after. */
     snprintf(url, sizeof(url), "http://%s/local/muse175/update.bin", host);
     ESP_LOGI(TAG, "fetching %s", url);
     set_status("\xe4\xb8\x8b\xe8\xbd\xbd\xe4\xb8\xad");   /* 下载中 */

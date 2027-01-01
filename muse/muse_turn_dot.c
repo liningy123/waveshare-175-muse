@@ -43,6 +43,7 @@
 #define RESPONDING_STEPS 12
 
 static float s_dot_cx, s_dot_cy, s_dot_r;
+static int s_dot_w, s_dot_h;
 static int s_dot_bx0, s_dot_by0, s_dot_bx1, s_dot_by1;
 static atomic_bool s_dot_still;
 static atomic_bool s_dot_in_call;
@@ -65,6 +66,7 @@ void muse_turn_dot_init(int width, int height, bool round, int corner_px)
     gap = gap < 2 ? 2 : gap;
     s_dot_cx = width / 2.0f;
     s_dot_cy = ring + gap + s_dot_r;
+    s_dot_w = width; s_dot_h = height;
     /* One px of anti-aliasing past the radius, then whole groups of 4
      * columns and pairs of rows. */
     int x0 = (int)floorf(s_dot_cx - s_dot_r - 1), x1 = (int)ceilf(s_dot_cx + s_dot_r + 1);
@@ -77,6 +79,22 @@ void muse_turn_dot_init(int width, int height, bool round, int corner_px)
     s_dot_bx1 = x1 > width ? width : x1;
     s_dot_by0 = y0 < 0 ? 0 : y0;
     s_dot_by1 = y1 > height ? height : y1;
+    atomic_fetch_add(&s_dot_gen, 1);
+}
+
+/* 1.0.13 (ning): on the plush face the dot sits between Wi-Fi and
+ * battery; its ring-derived centre (y23) rode 9 px above the status
+ * row's centre (y32). The UI moves it onto the row centre. */
+void muse_turn_dot_set_cy(float cy)
+{
+    s_dot_cy = cy;
+    int x0 = (int)floorf(s_dot_cx - s_dot_r - 1), x1 = (int)ceilf(s_dot_cx + s_dot_r + 1);
+    int y0 = (int)floorf(s_dot_cy - s_dot_r - 1), y1 = (int)ceilf(s_dot_cy + s_dot_r + 1);
+    x0 &= ~3; x1 = (x1 + 3) & ~3; y0 &= ~1; y1 = (y1 + 1) & ~1;
+    s_dot_bx0 = x0 < 0 ? 0 : x0;
+    s_dot_bx1 = x1 > s_dot_w ? s_dot_w : x1;
+    s_dot_by0 = y0 < 0 ? 0 : y0;
+    s_dot_by1 = y1 > s_dot_h ? s_dot_h : y1;
     atomic_fetch_add(&s_dot_gen, 1);
 }
 

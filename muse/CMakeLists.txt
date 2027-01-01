@@ -97,7 +97,7 @@ if(CONFIG_MUSE_ENABLED)
     else()
         # The LVGL UI: the face, home, menu, Settings, keypad and passcode screens. The v1.0 home's icon set and
         # passcode screens only with BLE gadget audio (muse_home_ui.h).
-        list(APPEND srcs "muse_ui.c")
+        list(APPEND srcs "muse_ui.c" "muse_notify_avatar.c" "muse_notify_avatar_small.c")
         if(CONFIG_MUSE_GADGET_BLE_AUDIO)
             list(APPEND srcs "muse_icons.c")
         endif()
@@ -366,13 +366,20 @@ if(CONFIG_MUSE_ENABLED)
     endif()
     if(CONFIG_MUSE_BAMBU175)
         list(APPEND srcs "muse_bambu175.c" "muse_ota175.c")   # Bambu printer page + LAN OTA (Waveshare 1.75)
-        list(APPEND srcs "muse_watch175_face.c")  # original minimal watch face
+        list(APPEND srcs "muse_watch175_face.c")  # original public faces
     endif()
     if(CONFIG_MUSE_ROTATE175)
         list(APPEND srcs "muse_rotate175.c")   # v41 rotation + dizzy (Waveshare 1.75)
         if(NOT CONFIG_MUSE_MOTION_GESTURES)
             list(APPEND srcs "boards/qmi8658_motion.c")
         endif()
+    endif()
+    if(CONFIG_MUSE_PLUSH175)
+        list(APPEND srcs "muse_plush175.c")   # test 1.0 plush home (Waveshare 1.75)
+        # 1.0.3: the home header at the preview's proportions --
+        # Montserrat Medium 74 digits for the time, CJK font Medium 26
+        # subset for the date (fonts/muse_font_plush_*.c).
+        list(APPEND srcs "fonts/muse_font_plush_time_74.c")
     endif()
     if(CONFIG_MUSE_LINGTTS175)
         list(APPEND srcs "muse_lingtts175.c")   # local TTS replies (Waveshare 1.75)

@@ -1096,6 +1096,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
             break;
         }
         muse_state_set_level(muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK));
+        muse_state_set_mic_level(muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK));   /* 1.0.13: waveform */
         muse_wakeword_on_audio(s_chunk, MUSE_AUDIO_CHUNK);   /* live endpointing feed */
 #if MUSE_LOW_MEM
         if (s_pre_fill) {
@@ -1582,6 +1583,7 @@ static toggle_t toggle_gate(bool barge_in)
         }
         pre_put();
         muse_state_set_level(muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK));
+        muse_state_set_mic_level(muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK));   /* 1.0.13: waveform */
         captured += MUSE_AUDIO_CHUNK;
     }
     if (result != TOGGLE_RECORD) {
@@ -2163,11 +2165,23 @@ static bool can_record(void)
     s_rec_cap = 0;
     {
         size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+#if CONFIG_MUSE_PLUSH175
+        /* 1.0.2: beside the plush buffer the kept copy must leave
+         * room for the session scratch (~393 KB) plus call buffers
+         * on a reconnect -- 1.0.1 kept a copy and then could not
+         * connect. Cap 6 s, bigger reserves; streaming is primary. */
+        size_t reserve = st.state == MUSE_HATCH_REACHABLE ? 320 * 1024 : 640 * 1024;
+#else
         size_t reserve = st.state == MUSE_HATCH_REACHABLE ? 160 * 1024 : 448 * 1024;
+#endif
         size_t cap_secs = free_psram > reserve
                               ? (free_psram - reserve) / (MUSE_AUDIO_RATE * sizeof(int16_t))
                               : 0;
+#if CONFIG_MUSE_PLUSH175
+        if (cap_secs > 6) cap_secs = 6;
+#else
         if (cap_secs > 16) cap_secs = 16;
+#endif
         while (cap_secs >= 4 && !s_rec) {
             s_rec = heap_caps_malloc(cap_secs * MUSE_AUDIO_RATE * sizeof(int16_t),
                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -2463,6 +2477,7 @@ static void run_call(bool ptt, size_t waking_chunks)
         if (aec_mic) show_mic = true;   /* the listening meter stays responsive */
 #endif
         float mic_level = show_mic ? muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK) : 0;
+        if (show_mic) muse_state_set_mic_level(mic_level);   /* 1.0.13: his voice moves the wave in every call view */
         if (s_monitor) s_monitor_db = show_mic ? muse_audio_dbfs(s_chunk, MUSE_AUDIO_CHUNK) : -100.0f;
         bool flushed = false;
         size_t n = 0;
@@ -2800,6 +2815,7 @@ static void mg_turn(mg_route_t route, bool from_client, bool barge_in, bool wake
         }
         s_chunk_us = esp_timer_get_time();   /* muse_voice_capture_stalled */
         muse_state_set_level(muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK));
+        muse_state_set_mic_level(muse_audio_level(s_chunk, MUSE_AUDIO_CHUNK));   /* 1.0.13: waveform */
         held += MUSE_AUDIO_CHUNK;
         if (!mg_voice_audio(s_chunk, MUSE_AUDIO_CHUNK)) {
             break;   /* the client went, stopped it, or the queue's full */

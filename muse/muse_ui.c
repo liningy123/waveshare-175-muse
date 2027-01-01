@@ -33,6 +33,7 @@
 
 #include <stdatomic.h>
 #include "muse_options_ui.h"
+#include "muse_options.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -121,7 +122,15 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #endif
 #if CONFIG_MUSE_ROTATE175
 #include "muse_rotate175.h"
-#include "boards/muse_lcd_bands.h"   /* v61 present horizon for finger extrapolation */
+#endif
+#if CONFIG_MUSE_BAMBU175
+#include "boards/muse_lcd_bands.h"   /* v61 present horizon for finger extrapolation (drag, rotate or not) */
+#endif
+#if CONFIG_MUSE_PLUSH175
+#include "muse_plush175.h"   /* 1.0.3: frame geometry macros, no hardcoded 384x320 */
+LV_FONT_DECLARE(muse_font_plush_time_74)
+LV_FONT_DECLARE(muse_font_cjk_noto_16)
+#define muse_font_plush_date_26 muse_font_cjk_noto_16 /* public build: Noto fallback, CJK font subset not redistributed */
 #endif
 #include "muse_vol_show.h"
 #include "muse_ring_clip.h"
@@ -129,6 +138,8 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
 #include "muse_text.h"
 #include "muse_wifi.h"
 #include "muse_voice.h"
+#include "muse_notify_time.h"   /* 1.31: Always card, chirp cap */
+#include "muse_tickle.h"   /* 1.30: rub / four taps -> laugh */
 #include "muse_volume_swipe.h"
 #if CONFIG_MUSE_VIDEO
 #include "muse_video.h"
@@ -376,11 +387,183 @@ static void ring_fill(uint8_t *row, int x, int w, int a, int b, bool swapped)
     while (p < e) *p++ = px;   /* exactly 0xE1C7 on the panel */
 }
 
+
+#if CONFIG_MUSE_PLUSH175
+/*
+ * 1.0.10 (ning): the call waveform -- white radial bars just inside
+ * the red mic ring, centred on the bottom of the circle and
+ * symmetric left/right. Louder = wider and taller: the bars climb
+ * further up both sides of the circle as the level rises, the
+ * centre bar is the newest sample and the sides are older ones, so
+ * the wave travels outward/upward. Flush-painted like the ring and
+ * the turn dot (no LVGL objects, no extra redraw of the character);
+ * plush_wave_sync() rebuilds the row spans at ~6 Hz (1.0.11) while a call
+ * runs and invalidates only the bottom arc band. Silence still
+ * shows a short centred stub so the call reads as live.
+ */
+#define WAVE_BARS 15            /* centre + 14 each side */
+#define WAVE_STEP_DEG 4.2f      /* bar pitch along the circle */
+#define WAVE_R_OUT 217          /* just inside the ring's inner r223 */
+#define WAVE_MAX_SPANS 1400
+typedef struct { int16_t y, x0, x1; } wave_span_t;
+static wave_span_t s_wave_spans[WAVE_MAX_SPANS];
+static int s_wave_nspans;
+static bool s_wave_on;
+static float s_wave_hist[WAVE_BARS];   /* [0] newest (centre) */
+static float s_wave_level;             /* smoothed, drives the width */
+static int64_t s_wave_last_us;
+
+static void wave_invalidate(void)
+{
+    /* 1.0.11 (ning: call character very laggy/tearing): the old
+     * whole band {24,318,441,465} repainted the character's torso
+     * every 80 ms on top of the mouth frames. Invalidate only
+     * where bars can be: the two side arcs and the bottom strip. */
+    lv_area_t left = {24, 318, 98, 432};
+    lv_area_t right = {368, 318, s_w - 25, 432};
+    lv_area_t bottom = {92, 392, s_w - 93, s_h - 1};
+    lv_obj_invalidate_area(lv_layer_sys(), &left);
+    lv_obj_invalidate_area(lv_layer_sys(), &right);
+    lv_obj_invalidate_area(lv_layer_sys(), &bottom);
+}
+
+static void wave_build(void)
+{
+    s_wave_nspans = 0;
+    if (!s_wave_on || s_w <= 0) return;
+    float cx = s_w / 2.0f, cy = s_h / 2.0f;
+    /* How far up the sides the wave reaches: quiet = a centred
+     * stub, loud = most of the way up both sides. */
+    float reach = 2.0f + s_wave_level * (WAVE_BARS - 3.0f);
+    for (int i = -(WAVE_BARS - 1); i < WAVE_BARS; i++) {
+        int ai = i < 0 ? -i : i;
+        if (ai > reach + 1.0f) continue;
+        float taper = 1.0f - 0.45f * (ai / (float)(WAVE_BARS - 1));
+        float edge = ai <= reach ? 1.0f : reach + 1.0f - ai;   /* fade the tip bar in */
+        float len = (7.0f + s_wave_hist[ai] * 27.0f) * taper * edge;
+        if (len < 4.0f) len = 4.0f;
+        /* Bar directions are fixed: trig once, not 29x per rebuild. */
+        static float ux_tab[2 * WAVE_BARS - 1], uy_tab[2 * WAVE_BARS - 1];
+        static bool trig_ready;
+        if (!trig_ready) {
+            for (int k = -(WAVE_BARS - 1); k < WAVE_BARS; k++) {
+                float ang = (90.0f + k * WAVE_STEP_DEG) * 3.14159265f / 180.0f;
+                ux_tab[k + WAVE_BARS - 1] = cosf(ang);
+                uy_tab[k + WAVE_BARS - 1] = sinf(ang);
+            }
+            trig_ready = true;
+        }
+        float ux = ux_tab[i + WAVE_BARS - 1], uy = uy_tab[i + WAVE_BARS - 1];
+        /* Row spans of this bar: stamp along its radial line. Only
+         * the touched rows are cleared/scanned (was all 466). */
+        static int16_t row_lo[466], row_hi[466];
+        int y_min = 466, y_max = -1;
+        {
+            int ya = (int)(cy + uy * (WAVE_R_OUT - len)) - 4;
+            int yb = (int)(cy + uy * WAVE_R_OUT) + 4;
+            if (ya > yb) { int t = ya; ya = yb; yb = t; }
+            if (ya < 0) ya = 0;
+            if (yb >= s_h) yb = s_h - 1;
+            if (yb >= 466) yb = 465;
+            for (int y = ya; y <= yb; y++) row_lo[y] = row_hi[y] = -1;
+        }
+        for (float r = WAVE_R_OUT - len; r <= WAVE_R_OUT; r += 1.0f) {
+            int px = (int)lroundf(cx + ux * r), py = (int)lroundf(cy + uy * r);
+            for (int dy = -2; dy <= 2; dy++) {
+                int y = py + dy;
+                if (y < 0 || y >= s_h || y >= 466) continue;
+                if (y < y_min) y_min = y;
+                if (y > y_max) y_max = y;
+                int hw = dy == -2 || dy == 2 ? 1 : 2;   /* rounded bar, ~5 px wide */
+                if (row_lo[y] < 0 || px - hw < row_lo[y]) row_lo[y] = px - hw;
+                if (px + hw + 1 > row_hi[y]) row_hi[y] = px + hw + 1;
+            }
+        }
+        for (int y = y_min; y <= y_max && y < 466; y++) {
+            if (y < 0 || row_lo[y] < 0 || s_wave_nspans >= WAVE_MAX_SPANS) continue;
+            s_wave_spans[s_wave_nspans++] = (wave_span_t){ y, row_lo[y], row_hi[y] };
+        }
+    }
+}
+
+static void wave_paint(uint8_t *base, int stride, int ax, int ay, int aw, int ah, bool swapped)
+{
+    if (!s_wave_on) return;
+    uint16_t px = swapped ? 0xFFFF : 0xFFFF;   /* white either byte order */
+    for (int i = 0; i < s_wave_nspans; i++) {
+        int y = s_wave_spans[i].y;
+        if (y < ay || y >= ay + ah) continue;
+        int a = s_wave_spans[i].x0, b = s_wave_spans[i].x1;
+        if (a < ax) a = ax;
+        if (b > ax + aw) b = ax + aw;
+        if (b <= a) continue;
+        uint16_t *row = (uint16_t *)(void *)(base + (size_t)(y - ay) * stride) + (a - ax);
+        for (int x = a; x < b; x++) *row++ = px;
+    }
+}
+
+static bool notify_card_active(void);   /* defined below */
+/* LVGL task (mode_watch, 15 ms): sample the level at ~12 Hz while a
+ * call runs, rebuild spans, invalidate the bottom arc band only.
+ * On call end, one last invalidation clears the wave. */
+static void plush_wave_sync(void)
+{
+    bool in_call = muse_voice_in_call();
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    in_call = in_call || muse_call_active();
+#endif
+    /* 1.0.13 (ning): the wave also runs on a long-press BOOT turn
+     * (listening and the spoken reply), not only in a call -- it
+     * never showed there before. */
+    muse_mode_t mode = muse_state_mode(NULL);
+    in_call = in_call || mode == MUSE_MODE_LISTENING ||
+              (mode == MUSE_MODE_SPEAKING && muse_state_own_turn());
+    /* 1.0.15 (ning): no wave while a push card is read aloud --
+     * call and long-press keep it, the push circle stays clean. */
+    if (notify_card_active()) in_call = false;
+    int64_t now = esp_timer_get_time();
+    if (!in_call) {
+        if (s_wave_on) {
+            s_wave_on = false;
+            s_wave_nspans = 0;
+            s_wave_level = 0;
+            memset(s_wave_hist, 0, sizeof(s_wave_hist));
+            wave_invalidate();
+        }
+        return;
+    }
+    if (s_wave_on && now - s_wave_last_us < 160000) return;   /* 1.0.11: 6 Hz, half the repaint load in a call */
+    s_wave_last_us = now;
+    /* 1.0.13 (ning: "he speaks and the wave does not move"): the
+     * shared level is the speaker's while Muse talks and zero in
+     * WORKING, and a 6 Hz sample of an instantaneous 20 ms chunk
+     * misses speech peaks. Drive the wave from the peak-held mic
+     * level, falling back to the speaker level for Muse's voice,
+     * with a gain so ordinary speech climbs the sides. */
+    float mic = muse_state_mic_level();
+    float level = muse_state_level();
+    if (mic > level) level = mic;
+    level *= 1.6f;
+    if (level < 0) level = 0;
+    if (level > 1) level = 1;
+    s_wave_level += (level - s_wave_level) * (level > s_wave_level ? 0.55f : 0.18f);
+    memmove(&s_wave_hist[1], &s_wave_hist[0], sizeof(float) * (WAVE_BARS - 1));
+    s_wave_hist[0] = level;
+    s_wave_on = true;
+    wave_build();
+    wave_invalidate();
+}
+#endif
+
 static void on_flush_start(lv_event_t *e)
 {
     bool ring = muse_mic_ring_on();
     bool dot = muse_turn_dot_shown() != MUSE_TURN_DOT_OFF;   /* the turn dot: the same way, after the ring */
+#if CONFIG_MUSE_PLUSH175
+    if (!ring && !dot && !s_wave_on) {
+#else
     if (!ring && !dot) {
+#endif
         return;
     }
     lv_display_t *disp = lv_event_get_target(e);
@@ -401,6 +584,9 @@ static void on_flush_start(lv_event_t *e)
     if (dot) {
         muse_turn_dot_paint(base, (int)stride, a->x1, a->y1, w, a->y2 - a->y1 + 1, cf == LV_COLOR_FORMAT_RGB565_SWAPPED);
     }
+#if CONFIG_MUSE_PLUSH175
+    wave_paint(base, (int)stride, a->x1, a->y1, w, a->y2 - a->y1 + 1, cf == LV_COLOR_FORMAT_RGB565_SWAPPED);
+#endif
     for (int y = a->y1; ring && y <= a->y2; y++) {
         int o0, o1, i0, i1;
         if (!muse_mic_ring_row(y, &o0, &o1, &i0, &i1)) {
@@ -482,6 +668,23 @@ static void turn_dot_sync(void)
     in_call = in_call || muse_call_active();
 #endif
     muse_turn_dot_set_in_call(in_call);
+    /* 1.40 (ning): the Control Centre overlay brings its title up to the top
+     * centre, where the dot sits (y 32); lift the dot to y 14 while the
+     * overlay is open/sliding/closing so it clears the title and still shows
+     * whether a turn is thinking/responding. */
+    static bool s_dot_raised;
+    bool raise = s_settings_open || s_settings_sliding || s_settings_closing;
+    if (raise != s_dot_raised) {
+        s_dot_raised = raise;
+        int x0, y0, x1, y1;
+        muse_turn_dot_box(&x0, &y0, &x1, &y1);
+        lv_area_t old = { x0, y0, x1 - 1, y1 - 1 };
+        lv_obj_invalidate_area(lv_layer_sys(), &old);
+        muse_turn_dot_set_cy(raise ? 14.0f : 32.0f);
+        muse_turn_dot_box(&x0, &y0, &x1, &y1);
+        lv_area_t now = { x0, y0, x1 - 1, y1 - 1 };
+        lv_obj_invalidate_area(lv_layer_sys(), &now);
+    }
     if (muse_turn_dot_update(kind, esp_timer_get_time())) {
         invalidate_dot();
     }
@@ -498,7 +701,21 @@ static lv_obj_t *s_pair_hint;
 static lv_obj_t *s_notify_card;
 static lv_obj_t *s_notify_title;
 static lv_obj_t *s_notify_msg;
+static lv_obj_t *s_notify_msg_box;  /* 1.28 round-card scroll viewport */
 static lv_obj_t *s_notify_footer;
+#if CONFIG_MUSE_BAMBU175
+/* WB V5 "Wear card": header (avatar, name, sub, time), chips row. */
+static lv_obj_t *s_notify_head;
+static lv_obj_t *s_notify_avatar;
+static lv_obj_t *s_notify_name;
+static lv_obj_t *s_notify_sub;
+static lv_obj_t *s_notify_time;
+static lv_obj_t *s_notify_chips;
+static lv_obj_t *s_notify_btn_ok;
+static lv_obj_t *s_notify_btn_later;
+extern const lv_image_dsc_t muse_notify_avatar;
+extern const lv_image_dsc_t muse_notify_avatar_small;   /* 1.0.19: 60x60 card avatar */
+#endif
 EXT_RAM_BSS_ATTR static char s_notify_title_buf[96];
 EXT_RAM_BSS_ATTR static char s_notify_msg_buf[768];
 static int64_t s_notify_expire_us;
@@ -652,6 +869,13 @@ static bool s_caption_shown;
 #endif
 static lv_obj_t *s_state_lbl;
 static lv_obj_t *s_name_lbl;    /* this gadget's own name, to tell it from the next one */
+#if CONFIG_MUSE_PLUSH175
+static lv_obj_t *s_plush_time_lbl;   /* test 1.0 home: big time + date over the character */
+static lv_obj_t *s_plush_date_lbl;
+static lv_obj_t *s_plush_status_row;    /* 1.0.7: yields to the mic ring / turn dot */
+static lv_obj_t *s_plush_dot_spacer;    /* 1.0.7: opens between Wi-Fi and battery for the dot */
+static bool s_state_busy;               /* 1.0.21: system working (not idle/Ready) -> pill takes the date row */
+#endif
 static lv_obj_t *s_power_lbl;
 static lv_obj_t *s_battery_icon;   /* v24: drawn battery in the status row (NULL: text label) */
 static lv_obj_t *s_caption_lbl;
@@ -688,7 +912,193 @@ static bool speaker_revealed(void)
     return esp_timer_get_time() < s_speaker_until_us;
 }
 static int s_dot_base[PAGE_DOTS][2];
-static float s_dizzy_env, s_dizzy_env_t;
+#endif
+#if CONFIG_MUSE_BAMBU175
+/* 1.29 sleepy / waking performances (avatar/muse_pixel.c draws them
+ * from pose progress; this file only decides when they play).
+ *
+ * Sleepy is predicted, not scheduled: auto-sleep fires when the
+ * idle time passes the sleep setting (muse_input check_sleep), so
+ * the last 4 s before that are known here from muse_state_idle_secs.
+ * Any interaction pokes the idle clock back to zero, which cancels
+ * sleepy (and the pending snores) on the next frame -- the screen
+ * timing itself is untouched. Manual sleep from a menu has no
+ * 4 s warning and simply goes dark as before.
+ *
+ * Waking plays on the dark->lit transition in update_sleep, but
+ * only for a user wake: push paths (notify card, attention image,
+ * update card) stamp s_push_wake_until_us before waking, so a
+ * night push lights the screen without the stretch. A dark spell
+ * under 3 s (a quick off/on) also skips it. */
+static int64_t s_dark_since_us;
+static _Atomic int64_t s_push_wake_until_us;  /* stamped from push tasks */
+static int64_t s_waking_start_us;
+static float s_sleepy_prev_t = -1.0f;   /* last frame's sleepy seconds */
+
+/* 1.30 tickle (muse_tickle.h recognizes, tickle_tick below samples and
+ * arbitrates): a rub or four taps starts the laugh; activity (another
+ * reversal or tap) keeps it looping; 1.2 s after the last activity the
+ * laugh gives way to 1.6 s of panting, then idle. */
+static muse_tickle_t s_tickle;
+static bool s_tickle_touch_down;
+static int64_t s_tickle_start_us;    /* laugh start, 0 = not laughing */
+static int64_t s_tickle_last_us;     /* last tickle activity */
+static int s_tickle_vol_origin;      /* volume/speaker at touch-down, for */
+static bool s_tickle_speaker_origin; /* restoring a claimed volume swipe */
+
+/* The sleepy snores (at 2.4 s and 3.2 s of the timeline): a short
+ * low synthesized breath, well under the chirp's level, generated
+ * sample by sample -- no audio asset. One throwaway task per snore
+ * (deleted on exit, nothing resident), writing in 10 ms pieces so
+ * an interaction cancels it almost at once. */
+#define SNORE_AMP 1500.0f   /* chirp is 7000, wheel tick 3000: a murmur */
+static atomic_bool s_snore_busy;
+static atomic_bool s_snore_cancel;
+static atomic_int s_snore_variant;
+static void __attribute__((optimize("Os"))) snore_task(void *arg)
+{
+    (void)arg;
+    int variant = atomic_load(&s_snore_variant);
+    enum { MS = 520, N = MUSE_AUDIO_RATE * MS / 1000, CHUNK = MUSE_AUDIO_RATE / 100 };
+    int16_t buf[CHUNK];   /* on the throwaway task's stack, no bss */
+    float f0 = variant ? 74.0f : 84.0f;   /* second snore a touch deeper */
+    float phase = 0.0f, lp = 0.0f;
+    uint32_t rng = 0x2545f491u + (uint32_t)variant * 0x9e3779b9u;
+    for (int base = 0; base < N && !atomic_load(&s_snore_cancel); base += CHUNK) {
+        int n = N - base < CHUNK ? N - base : CHUNK;
+        for (int i = 0; i < n; i++) {
+            float x = (float)(base + i) / N;
+            float f = f0 * (1.0f - 0.22f * x);          /* pitch sags as it ends */
+            phase += 2.0f * 3.14159265f * f / MUSE_AUDIO_RATE;
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            float noise = (float)(int32_t)rng / 2147483648.0f;
+            lp += (noise - lp) * 0.08f;                  /* breath, low-passed */
+            float env = sinf(3.14159265f * x);
+            env *= env;
+            float s = sinf(phase) + 0.45f * sinf(2.0f * phase)
+                    + 0.18f * sinf(3.0f * phase) + 1.6f * lp;
+            buf[i] = (int16_t)(s * env * SNORE_AMP);
+        }
+        muse_audio_write(buf, n);
+    }
+    muse_audio_write_end();
+    atomic_store(&s_snore_busy, false);
+    vTaskDelete(NULL);
+}
+static void snore_start(int variant)
+{
+    if (!muse_board->audio_init || !muse_settings_speaker_on() ||
+        muse_settings_volume() <= 0) {
+        return;
+    }
+    if (atomic_exchange(&s_snore_busy, true)) return;   /* one at a time */
+    atomic_store(&s_snore_variant, variant);
+    atomic_store(&s_snore_cancel, false);
+    if (xTaskCreate(snore_task, "snore", 3072, NULL, 2, NULL) != pdPASS) {
+        atomic_store(&s_snore_busy, false);
+    }
+}
+
+/* Pose progress for the 1.29 performances (0 = not playing).
+ * Talking or listening takes the face back at once from all three.
+ * Os/noinline: frame_tick_body is hot and XIP headroom is tight. */
+static void __attribute__((noinline, optimize("Os")))
+expr_pose_feed(muse_mode_t mode, float *out_dizzy, float *out_sleepy,
+               float *out_waking, float *out_tickle, float *out_pant)
+{
+    /* 1.29 performances for the avatar renderer, each as progress
+     * 0..1 through its timeline (0 = not playing). Talking or
+    * listening takes the face back at once from all three. */
+    float pose_dizzy = 0.0f, pose_sleepy = 0.0f, pose_waking = 0.0f;
+    float pose_tickle = 0.0f, pose_pant = 0.0f;
+#if CONFIG_MUSE_ROTATE175
+    if (s_face_active && (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_THINKING)) {
+        pose_dizzy = muse_rotate175_dizzy_progress();
+    }
+#endif
+#if CONFIG_MUSE_BAMBU175
+    if (pose_dizzy <= 0.0f && s_face_active && mode == MUSE_MODE_IDLE &&
+        !muse_voice_in_call()) {
+        /* Tickle: laugh while the hand keeps it up (1.2 s of grace
+         * after the last reversal/tap), then pant for 1.6 s. It holds
+         * waking and sleepy off -- the hand is on the face. */
+        if (s_tickle_start_us) {
+            int64_t now_us = esp_timer_get_time();
+            float since_last = (float)(now_us - s_tickle_last_us) / 1e6f;
+            if (since_last < 1.2f) {
+                float in = (float)(now_us - s_tickle_start_us) / 1e6f / 0.15f;
+                pose_tickle = in < 1.0f ? (in > 0.01f ? in : 0.01f) : 1.0f;
+            } else if (since_last < 2.8f) {
+                float pt = (since_last - 1.2f) / 1.6f;
+                pose_pant = pt < 0.15f ? pt / 0.15f
+                          : pt > 0.75f ? (1.0f - pt) / 0.25f : 1.0f;
+                if (pose_pant < 0.01f) pose_pant = 0.01f;
+            } else {
+                s_tickle_start_us = 0;
+            }
+        }
+        /* Waking: 1.5 s from the dark->lit transition (update_sleep
+         * already refused push wakes). A turn cancels it for good,
+         * it does not resume after. */
+        if (s_waking_start_us && pose_tickle <= 0.0f && pose_pant <= 0.0f) {
+            float wt = (float)(esp_timer_get_time() - s_waking_start_us) / 1e6f;
+            if (wt >= 0.0f && wt < 1.5f) {
+                pose_waking = wt / 1.5f;
+                if (pose_waking <= 0.0f) pose_waking = 0.001f;
+            } else {
+                s_waking_start_us = 0;
+            }
+        }
+        /* Sleepy: the last 4 s before auto-sleep (see the state
+         * block above). Holds that keep the panel lit past the
+         * setting -- charged-hold, a push card up, local TTS --
+         * also hold sleepy off, so it never yawns and then stays
+         * lit; any poke resets the idle clock and cancels it. */
+        int after_s = muse_settings_sleep_s();
+        float sleepy_t = -1.0f;
+        if (pose_waking <= 0.0f && pose_tickle <= 0.0f && pose_pant <= 0.0f && after_s > 8 && !muse_input_charged_hold() &&
+            !muse_mic_ring_on() &&
+            !s_notify_active && !s_notify_pending_show
+#if CONFIG_MUSE_LINGTTS175
+            && !muse_lingtts175_speaking()
+#endif
+#if CONFIG_MUSE_AVATAR_SYNC
+            && !s_avatar_visible   /* a personal avatar covers Pixel Muse: no snore */
+#endif
+#if CONFIG_MUSE_PIXEL_AVATAR
+            && !s_pixel_visible
+#endif
+        ) {
+            float remain = (float)after_s - muse_state_idle_secs();
+            if (remain > 0.0f && remain <= 4.0f) sleepy_t = 4.0f - remain;
+        }
+        if (sleepy_t >= 0.0f) {
+            pose_sleepy = sleepy_t / 4.0f;
+            if (pose_sleepy <= 0.0f) pose_sleepy = 0.001f;
+            /* Snores at 2.4 s and 3.2 s, crossed since last frame. */
+            if (s_sleepy_prev_t >= 0.0f) {
+                if (s_sleepy_prev_t < 2.4f && sleepy_t >= 2.4f) snore_start(0);
+                if (s_sleepy_prev_t < 3.2f && sleepy_t >= 3.2f) snore_start(1);
+            }
+        } else if (s_sleepy_prev_t >= 0.0f) {
+            atomic_store(&s_snore_cancel, true);   /* interrupted: hush */
+        }
+        s_sleepy_prev_t = sleepy_t;
+    } else {
+        if (mode != MUSE_MODE_IDLE) s_waking_start_us = 0;
+        s_tickle_start_us = 0;   /* a turn or a page change ends the laugh */
+        if (s_sleepy_prev_t >= 0.0f) {
+            atomic_store(&s_snore_cancel, true);
+            s_sleepy_prev_t = -1.0f;
+        }
+    }
+#endif
+    *out_dizzy = pose_dizzy;
+    *out_sleepy = pose_sleepy;
+    *out_waking = pose_waking;
+    *out_tickle = pose_tickle;
+    *out_pant = pose_pant;
+}
 #endif
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
 static lv_obj_t *s_talk_hint_lbl, *s_end_hint_lbl;
@@ -721,7 +1131,12 @@ static bool s_image_dirty;
  * both): one chirp every 2.5 s until the card's expiry
  * (s_alert_chirp_until_us, which follows the expiry when TTS rolls it
  * forward in notify_sync), the tap / hide / expiry that clears
- * s_alert_on, or the same 10 min cap. While the push is being read
+ * s_alert_on, or the same 10 min cap. 1.31's Always card is the
+ * exception: it never expires, so its chirps are capped at 60 s
+ * (muse_notify_time.h) and the card then stays up in silence until
+ * tapped; the 10 min cap still bounds how long this task holds the
+ * panel lit, after which auto-sleep may darken it with the card
+ * still up underneath (wake shows it again). While the push is being read
  * aloud, a reply is speaking, ning is talking, or a call is on, the
  * chirp waits (alert_quiet) and resumes once quiet if the card is
  * still up -- it never talks over speech or a call. */
@@ -747,14 +1162,17 @@ static bool alert_quiet(void)
     muse_mode_t m = muse_state_mode(NULL);
     return m == MUSE_MODE_SPEAKING || m == MUSE_MODE_LISTENING;
 }
+static TaskHandle_t s_alert_task;   /* WB wb2 power: woken by alert_start_until */
 static void alert_task(void *arg)
 {
     (void)arg;
     unsigned seen = 0;
+    s_alert_task = xTaskGetCurrentTaskHandle();
     for (;;) {
         unsigned gen = atomic_load(&s_alert_gen);
         if (!atomic_load(&s_alert_on) || gen == seen) {
-            vTaskDelay(pdMS_TO_TICKS(250));
+            /* WB wb2 power: sleep until an alert arrives (was 250 ms poll = 4 wakes/s). */
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
             continue;
         }
         seen = gen;
@@ -789,6 +1207,8 @@ static void alert_start_until(int64_t chirp_until_us)
     atomic_store(&s_alert_on, true);
     if (!atomic_exchange(&started, true)) {
         xTaskCreate(alert_task, "img_alert", 4096, NULL, 3, NULL);
+    } else if (s_alert_task) {
+        xTaskNotifyGive(s_alert_task);
     }
 }
 static void alert_start(void)
@@ -815,11 +1235,47 @@ static uint16_t *s_face_bg_buf;
 #define FACE_BG_NONE ((uintptr_t)1)
 static atomic_uintptr_t s_face_bg_next;
 static bool s_face_bg_reply;   /* a reply's page holds the face: Pixel Muse and plain black for it */
+#if CONFIG_MUSE_PLUSH175
+/* Test 1.0 plush: the borrowed buffer muse_plush175.c decodes into.
+ * muse_ui never frees it (the owner outlives every hand-over), and
+ * s_face_bg_dirty asks the frame tick to invalidate its lower region
+ * after a fresh frame lands. */
+static uint16_t *s_face_bg_borrowed;
+static atomic_bool s_face_bg_dirty;
+static _Atomic int64_t s_face_bg_dirty_rect;   /* packed x1|y1<<16|x2<<32|y2<<48, -1 = whole frame */
+/* 1.0.7 (ning: the character tore in calls): one borrowed buffer,
+ * decoded on Core 0 while LVGL renders it on Core 1. Idle frames
+ * differ by a few pixels of fur, so a decode landing mid-render
+ * was invisible; call mouth frames differ across the whole
+ * character and decode is contended, so the next decode overwrote
+ * the buffer under LVGL's render -- top half one frame, bottom
+ * half the next -- and its changed-rect was diffed against a
+ * frame the panel had never shown, leaving stale patches. The
+ * handshake: every handed-over frame bumps s_face_bg_handed; the
+ * frame tick invalidates it and remembers the generation and
+ * rect; LV_EVENT_FLUSH_FINISH for a flush intersecting that rect
+ * (LVGL has finished reading the buffer into its draw buffer;
+ * the panel write after that reads the draw buffer, not ours)
+ * marks it presented. The decoder waits for presented before
+ * decoding into the buffer again (bounded, muse_plush175.c), so
+ * no second 167 KB buffer is taken from the call/TTS memory. */
+static atomic_uint s_face_bg_handed;
+static atomic_uint s_face_bg_presented;
+static uint32_t s_face_bg_awaiting;      /* LVGL task only */
+static lv_area_t s_face_bg_awaiting_rect;
+#endif
 
 /* The avatar face is drawn now (LVGL task). */
 static bool face_bg_up(void)
 {
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.2: the plush character is the only theme -- it stays up
+     * through voice replies and calls too, never yielding to the
+     * pixel character or a black reply page. */
+    return s_face_bg_buf != NULL;
+#else
     return s_face_bg_buf && !s_face_bg_reply;
+#endif
 }
 
 static void face_bg_visibility(void)
@@ -829,7 +1285,11 @@ static void face_bg_visibility(void)
     }
     bool up = face_bg_up();
     lv_obj_set_flag(s_face_bg, LV_OBJ_FLAG_HIDDEN, !up);
+#if CONFIG_MUSE_PLUSH175
+    lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, true);   /* pixel theme deleted: never shown */
+#else
     lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, up);   /* the avatar is the face: no Pixel Muse */
+#endif
 }
 
 static float s_level;
@@ -939,6 +1399,13 @@ static void settings_overlay_prepare(void)
         lv_obj_set_y(s_settings, -s_h);
     }
     lv_obj_move_foreground(s_settings);
+    /* 1.39 (ning): the unread pill / option chip sits on lv_layer_top, above
+     * this screen-level overlay, and update_chrome doesn't run while the
+     * slide freezes the scene -- left alone it floated on top of the Control
+     * Centre all the way down ("未读信息在最顶层"). Hide it the moment the
+     * pull claims the touch; update_chrome brings it back when the overlay
+     * closes. */
+    muse_options_ui_tick(false);
 }
 
 static void settings_overlay_open(void)
@@ -1035,7 +1502,12 @@ static void settings_overlay_close(bool animate)
  * the finger, bottom edge inside Settings pushes it back up
  * (settings_drag_tick). The strip stays clickable so a touch there
  * does not fall through to the page/settings list underneath, but
- * it no longer triggers anything itself. */
+ * it no longer triggers anything itself.
+ * 1.0.5 (ning): no top pill on the plush home -- it sat over the
+ * status row. Visual only: the strip and the pull-down drag
+ * (settings_drag_tick, SETDRAG_OPEN_ZONE) are untouched, and the
+ * bottom pill inside Settings stays as the push-up affordance.
+ * Other builds keep both pills. */
 #define SETTINGS_HANDLE_H 90
 #define SETTINGS_HANDLE_W 340
 
@@ -1060,6 +1532,9 @@ static lv_obj_t *settings_handle(lv_obj_t *parent, bool top)
         lv_obj_add_flag(strip, LV_OBJ_FLAG_CLICKABLE);
     }
     lv_obj_remove_flag(strip, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE);
+#if CONFIG_MUSE_PLUSH175
+    if (top) return strip;   /* 1.0.5: no top pill (see above) */
+#endif
     /* A small pill, so the edge reads as a handle. */
     lv_obj_t *pill = lv_obj_create(strip);
     lv_obj_remove_style_all(pill);
@@ -1952,7 +2427,6 @@ static const lv_font_t *caption_font(void)
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
     static lv_font_t font;
     if (!font.get_glyph_dsc) {
-        font = lv_font_unscii_16;
 #if CONFIG_MUSE_EMOJI
         font.fallback = &muse_font_emoji_16;
 #endif
@@ -2226,6 +2700,40 @@ static const char *live_caption_tail(const char *text, const answer_layout_t *la
     }
 }
 
+
+#if CONFIG_MUSE_PLUSH175
+/* 1.0.12 (ning): the caption capsule hugs its text -- short text a
+ * small capsule, long text a bigger one (two lines), never the old
+ * fixed box; the text sits vertically centred in the dark capsule
+ * (it used to hug the top edge of a three-line box). Same helper
+ * for the call reply and the long-press BOOT caption, so both
+ * places match. Sized only when the text changes, and only
+ * relaid out when the size actually changes, so a call's frame
+ * rate pays nothing for it. Empty text hides the capsule whole:
+ * normally nothing sits over the character. */
+static void plush_capsule_fit(lv_obj_t *lbl, const char *text, int max_w,
+                              int centre_y)
+{
+    if (!text || !text[0]) {
+        lv_obj_add_flag(lbl, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    const lv_font_t *font = lv_obj_get_style_text_font(lbl, 0);
+    lv_point_t size;
+    lv_text_get_size(&size, text, font, 0, CAPTION_LINE_SPACE,
+                     max_w, LV_TEXT_FLAG_NONE);
+    int w = (size.x < max_w ? size.x : max_w) + 36 + 2;
+    int h = size.y + 14;
+    if (lv_obj_get_width(lbl) != w || lv_obj_get_height(lbl) != h) {
+        lv_obj_set_size(lbl, w, h);
+        lv_obj_set_style_transform_pivot_x(lbl, w / 2, 0);
+        lv_obj_set_style_transform_pivot_y(lbl, h / 2, 0);
+    }
+    lv_obj_align(lbl, LV_ALIGN_CENTER, 0, centre_y);
+    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+}
+#endif
+
 /* Switches to answer layout `which`, or back to the usual one for -1. */
 static void set_answer(int which)
 {
@@ -2249,14 +2757,24 @@ static void set_answer(int which)
     if (s_home) {
         muse_home_set_hidden(l != NULL);
     }
+#if CONFIG_MUSE_PLUSH175
+    s_face_bg_reply = false;   /* 1.0.2: plush stays behind the reply text too */
+#else
     s_face_bg_reply = l != NULL;   /* a reply's text reads on black, not over the picture */
+#endif
     face_bg_visibility();
     if (l) {
         lv_obj_set_style_transform_scale_x(s_reply_lbl, l->scale * 256, 0);
         lv_obj_set_style_transform_scale_y(s_reply_lbl, l->scale * 256, 0);
+#if CONFIG_MUSE_PLUSH175
+        lv_obj_set_size(s_reply_lbl, l->w / l->scale + 36, l->h / l->scale + 14);
+        lv_obj_set_style_transform_pivot_x(s_reply_lbl, (l->w / l->scale + 36) / 2, 0);
+        lv_obj_set_style_transform_pivot_y(s_reply_lbl, (l->h / l->scale + 14) / 2, 0);
+#else
         lv_obj_set_size(s_reply_lbl, l->w / l->scale, l->h / l->scale);
         lv_obj_set_style_transform_pivot_x(s_reply_lbl, l->w / l->scale / 2, 0);
         lv_obj_set_style_transform_pivot_y(s_reply_lbl, l->h / l->scale / 2, 0);
+#endif
         lv_obj_align(s_reply_lbl, LV_ALIGN_CENTER, 0, l->top + l->h / 2);
         lv_obj_set_style_text_align(s_reply_lbl, l->align, 0);
     }
@@ -2394,30 +2912,38 @@ static void layout_read(int size)
     ESP_LOGI(TAG, "read pages at text size %d: %d x %d", size, l->cols, l->lines);
 }
 
-/*
- * The answer layouts, both with Muse centred. Heard: Muse a size smaller,
- * where it was if there's room, over three lines at the bottom. Read: Muse
- * small under the status line, and under it and the speaker button the
- * biggest page of reply text that fits inside the ring.
- */
-static void build_answer(lv_obj_t *face, int ring_in)
+/* 1.36 (ning): the heard reply (the subtitle under the character) follows
+ * Text size too. It used to be fixed to caption_font() (20 px), so on the
+ * 1.75 the Text size slider -- Extra large especially -- had no visible
+ * effect on the reply being read aloud. Montserrat 14 / 16 / 20 / 24 / 28
+ * with the CJK fallback, three lines as before. */
+static const lv_font_t *heard_font(int size)
 {
-    int spk_r = (SPEAKER_PX + SPEAKER_GROW_PX) / 2;
-    int spk_x = -s_w / 2 + 8 + spk_r, spk_y = -s_h / 2 + 8 + spk_r;
-    if (muse_board->round) {
-        spk_y = -ring_in * 5 / 8;
-        int d = ring_in - spk_r - 4;   /* just inside the ring, even when swollen */
-        spk_x = -(int)sqrtf((float)(d * d - spk_y * spk_y));
+    static lv_font_t copies[MUSE_TEXT_SIZES];
+    static const lv_font_t *const SIZES[MUSE_TEXT_SIZES] = {
+        [MUSE_TEXT_XSMALL] = &lv_font_montserrat_14,
+        [MUSE_TEXT_SMALL] = &lv_font_montserrat_16,
+        [MUSE_TEXT_MEDIUM] = &lv_font_montserrat_20,
+        [MUSE_TEXT_LARGE] = &lv_font_montserrat_24,
+        [MUSE_TEXT_XLARGE] = &lv_font_montserrat_28,
+    };
+    if (size < 0 || size >= MUSE_TEXT_SIZES) {
+        size = MUSE_TEXT_MEDIUM;
     }
-    const lv_font_t *font = caption_font();
+    return reply_font(SIZES[size], &copies[size]);
+}
+
+static void layout_heard(int size, int ring_in)
+{
+    answer_layout_t *l = &s_answers[ANSWER_HEARD];
+    const lv_font_t *font = heard_font(size);
     int cw = lv_font_get_glyph_width(font, 'M', ' ');
     int pitch = lv_font_get_line_height(font) + CAPTION_LINE_SPACE;
-
-    answer_layout_t *l = &s_answers[ANSWER_HEARD];
     int cell = s_canvas_px / MUSE_PX_W - 1;
     cell = cell > MINI_CELL_PX ? cell : MINI_CELL_PX;
     l->font = font;
     l->scale = 1;
+    l->own_font = true;
     l->px = MUSE_PX_W * cell;
     l->y = s_big_y;
     l->align = LV_TEXT_ALIGN_CENTER;
@@ -2434,19 +2960,56 @@ static void build_answer(lv_obj_t *face, int ring_in)
     if (l->top < art_bottom + 6) {
         l->y -= art_bottom + 6 - l->top;   /* no room under Muse: it moves up */
     }
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.10 (ning): subtitles below the chest -- the heard reply's
+     * top sits at y351 (character ink starts y216, face/chest above
+     * it), whatever width the layout picked; the dark backdrop's
+     * lower corners simply run past the circle's chord. */
+    s_answers[ANSWER_HEARD].top = 118;
+#endif
+    ESP_LOGI(TAG, "heard pages at text size %d: %d x %d", size, l->cols, l->lines);
+}
 
+/*
+ * The answer layouts, both with Muse centred. Heard: Muse a size smaller,
+ * where it was if there's room, over three lines at the bottom. Read: Muse
+ * small under the status line, and under it and the speaker button the
+ * biggest page of reply text that fits inside the ring.
+ */
+static void build_answer(lv_obj_t *face, int ring_in)
+{
+    int spk_r = (SPEAKER_PX + SPEAKER_GROW_PX) / 2;
+    int spk_x = -s_w / 2 + 8 + spk_r, spk_y = -s_h / 2 + 8 + spk_r;
+    if (muse_board->round) {
+        spk_y = -ring_in * 5 / 8;
+        int d = ring_in - spk_r - 4;   /* just inside the ring, even when swollen */
+        spk_x = -(int)sqrtf((float)(d * d - spk_y * spk_y));
+    }
+    const lv_font_t *font = caption_font();
+    layout_heard(muse_settings_text_size(), ring_in);
     s_ring_in = ring_in;
-    l = &s_answers[ANSWER_READ];
+    answer_layout_t *l = &s_answers[ANSWER_READ];
     int status_bottom = (muse_board->rim_controls ? 40 : 26 + s_dy) + 22 - s_h / 2; /* v29: icon row lower */
     l->px = MUSE_PX_W * MINI_CELL_PX;
     l->y = status_bottom + 2 + l->px / 2;   /* its sparkles clear of the status line */
     l->align = LV_TEXT_ALIGN_CENTER;
-    art_bottom = l->y + l->px / 2 - ART_BLANK_ROWS * MINI_CELL_PX;
+    int art_bottom = l->y + l->px / 2 - ART_BLANK_ROWS * MINI_CELL_PX;
     s_read_top = (art_bottom > spk_y + spk_r ? art_bottom : spk_y + spk_r) + 8;
     layout_read(muse_settings_text_size());
     ESP_LOGI(TAG, "reply pages: %d x %d heard", s_answers[ANSWER_HEARD].cols, s_answers[ANSWER_HEARD].lines);
 
     s_reply_lbl = make_label(face, font, COLOR_CAPTION);
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.10 (ning): white captions over the white character were
+     * unreadable -- a translucent dark rounded backdrop behind the
+     * text (the label box grows by the padding in set_answer, so
+     * pre-wrapped pages keep their width). */
+    muse_theme_set_style_bg_color(s_reply_lbl, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_reply_lbl, LV_OPA_60, 0);
+    lv_obj_set_style_radius(s_reply_lbl, LV_RADIUS_CIRCLE, 0);   /* 1.0.11 capsule ends */
+    lv_obj_set_style_pad_hor(s_reply_lbl, 18, 0);
+    lv_obj_set_style_pad_ver(s_reply_lbl, 7, 0);
+#endif
     lv_obj_set_style_text_line_space(s_reply_lbl, CAPTION_LINE_SPACE, 0);
     /* Pages come wrapped to fit; the transcript while thinking doesn't. */
     lv_label_set_long_mode(s_reply_lbl, LV_LABEL_LONG_MODE_WRAP);
@@ -2458,18 +3021,31 @@ static void build_answer(lv_obj_t *face, int ring_in)
     lv_obj_add_flag(s_review_position, LV_OBJ_FLAG_HIDDEN);
 #endif
 
+#if !CONFIG_MUSE_PLUSH175
     if (muse_board->touch && !muse_board->rim_controls && !s_home) {
         build_speaker(face, spk_x, spk_y);
     }
+#endif
 
     /* Out of the way while a page is up: the mode name, where Muse was. On
      * the home those stay hidden; set_answer() hides its chrome instead. */
     lv_obj_update_layout(face);
     if (!s_home) {
         s_answers[ANSWER_READ].hides[0] = s_state_lbl;
+#if CONFIG_MUSE_PLUSH175
+        /* The name stays hidden for good under the clock: not in
+         * hides[], or leaving a reply page would unhide it. */
+#else
         s_answers[ANSWER_READ].hides[1] = s_name_lbl;   /* the reply takes the top too */
+#endif
+#if CONFIG_MUSE_PLUSH175
+        s_answers[ANSWER_READ].hides[2] = s_plush_time_lbl;
+        s_answers[ANSWER_READ].hides[3] = s_plush_date_lbl;
+#endif
     }
+#if !CONFIG_MUSE_PLUSH175
     add_hides(&s_answers[ANSWER_READ], 2);
+#endif
     add_hides(&s_answers[ANSWER_HEARD], 0);
 }
 
@@ -2807,6 +3383,105 @@ static void on_volume_swipe(lv_event_t *e)
 }
 
 
+#if CONFIG_MUSE_BAMBU175
+/* ---- 1.30 tickle: rub the face or tap it four times, Muse laughs ----
+ * Sampled on swipe_tick's 15 ms timer like the page/settings drags, so
+ * it sees every touch whatever object LVGL gave it to. Arbitration:
+ * the touch must start on the central face region -- below the top
+ * settings zone (a pull-down there never arms), clear of the speaker
+ * (left) and the key icons (right) -- while the face is idle and
+ * uncovered, so Settings, the menu, the passcode, a push image and
+ * push-to-talk (s_touch_talk_down) never count. A rub's legs still
+ * claim the page drag / volume swipe on the way (they claim at
+ * 10 / ~19 px, a leg is 22+): on the trigger those claims are
+ * cancelled and what they moved is restored -- the page snaps back
+ * to the face, the volume and speaker return to their touch-down
+ * values and nothing is persisted -- so a tickle never turns a page
+ * or changes the volume. A long run past the recognizer's travel
+ * limits is a swipe and never triggers (muse_tickle.h). */
+static bool __attribute__((noinline, optimize("Os")))
+tickle_eligible(lv_point_t *point)
+{
+    return s_face_active && !s_settings_open && s_swipe_enabled &&
+           !s_touch_talk_down && !muse_state_asleep() &&
+           muse_state_mode(NULL) == MUSE_MODE_IDLE && !muse_voice_in_call() &&
+           !muse_menu_is_open() && !muse_passcode_ui_covering() &&
+           !muse_passcode_ui_locked_face() && !s_image_dsc.data &&
+           !(s_cover && !lv_obj_has_flag(s_cover, LV_OBJ_FLAG_HIDDEN)) &&
+           !(s_pair && !lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN)) &&
+           point->x > s_w * 18 / 100 && point->x < s_w * 82 / 100 &&
+           point->y > s_h * 26 / 100 && point->y < s_h * 83 / 100;
+}
+
+static void __attribute__((noinline, optimize("Os"))) tickle_trigger(void)
+{
+    /* Cancel the page drag: back to the face, no snap to the printer. */
+    if (s_drag_tracking || s_drag_claimed) {
+        s_drag_tracking = false;
+        s_drag_claimed = false;
+        if (s_tv && s_face) {
+            lv_anim_delete(s_tv, drag_scroll_to);
+            if (lv_obj_get_scroll_x(s_tv) != lv_obj_get_x(s_face)) {
+                lv_tileview_set_tile(s_tv, s_face, LV_ANIM_OFF);
+                s_shown_page = -1;
+            }
+        }
+    }
+    /* Cancel the volume swipe: restore, never persist. */
+    if (s_volume_swiping || s_volume_swipe.claimed) {
+        muse_audio_set_volume(s_tickle_vol_origin);
+        if (muse_settings_speaker_on() != s_tickle_speaker_origin) {
+            muse_settings_set_speaker_on(s_tickle_speaker_origin);
+            if (s_speaker) show_speaker(s_tickle_speaker_origin);
+        }
+        if (s_volume_hint) lv_obj_add_flag(s_volume_hint, LV_OBJ_FLAG_HIDDEN);
+    }
+    s_volume_swipe.tracking = false;
+    s_volume_swipe.claimed = false;
+    s_volume_swiping = false;
+    update_tileview_swipe();
+    int64_t now_us = esp_timer_get_time();
+    if (!s_tickle_start_us) {
+        s_tickle_start_us = now_us;
+        ESP_LOGI(TAG, "tickle: laughing");
+    }
+    s_tickle_last_us = now_us;
+}
+
+static void __attribute__((noinline, optimize("Os"))) tickle_tick(void)
+{
+    if (!s_indev) return;
+    lv_point_t point;
+    uint32_t now_ms = lv_tick_get();
+    if (lv_indev_get_state(s_indev) == LV_INDEV_STATE_PRESSED) {
+        lv_indev_get_point(s_indev, &point);
+        if (!s_tickle_touch_down) {
+            s_tickle_touch_down = true;
+            s_tickle_vol_origin = muse_settings_volume();
+            s_tickle_speaker_origin = muse_settings_speaker_on();
+            muse_tickle_down(&s_tickle, point.x, point.y, now_ms,
+                             tickle_eligible(&point));
+            return;
+        }
+        muse_tickle_event_t ev = muse_tickle_move(&s_tickle, point.x, point.y, now_ms);
+        if (ev == MUSE_TICKLE_TRIGGER) {
+            tickle_trigger();
+        } else if (ev == MUSE_TICKLE_REVERSAL && s_tickle_start_us) {
+            tickle_trigger();   /* keep laughing; cancel this touch's claims too */
+        }
+    } else if (s_tickle_touch_down) {
+        s_tickle_touch_down = false;
+        lv_indev_get_point(s_indev, &point);
+        muse_tickle_event_t ev = muse_tickle_up(&s_tickle, point.x, point.y, now_ms);
+        if (ev == MUSE_TICKLE_TRIGGER) {
+            tickle_trigger();
+        } else if (ev == MUSE_TICKLE_TAP && s_tickle_start_us) {
+            s_tickle_last_us = esp_timer_get_time();
+        }
+    }
+}
+#endif
+
 /* v24 battery icon, shared by the face status row and the printer
  * page. v22 drew this only in muse_home.c, which this board never
  * shows (MUSE_HOME_UI needs BLE gadget audio; the face kept the
@@ -2823,11 +3498,166 @@ static void on_volume_swipe(lv_event_t *e)
  * digits. Charging adds a yellow bolt at the frame's left inside
  * edge and shifts the digits right a little.
  * Children, in order: 0 frame, 1 nub, 2 fill, 3 bolt, 4 number.
- * Root is 52x20: frame 46 + nub 4. */
-#define BATT_ICON_W 52
-#define BATT_ICON_H 20
-#define BATT_FRAME_W 46
-#define BATT_FILL_W 40   /* frame inner width the fill spans */
+ * 1.0.3 (ning): the badge's icon at the badge's proportions, scaled
+ * from its 360 panel to this 466 one (x1.294): root 52x20 -> 67x26,
+ * frame 46 -> 60, nub 4x10 -> 5x13, bolt points and line widths
+ * scaled likewise, digits Montserrat 20 (the badge's 14 x1.294 is
+ * 18, which this build does not enable; 20 is the nearest enabled).
+ * Colour is the one deliberate difference: monochrome white frame,
+ * nub, bolt and digits (ning), not the badge's segment colours.
+ * Root is 67x26: frame 60 + nub 5.
+ * 1.0.4: bolt moved outside the frame, to the nub's right, so the
+ * root grew to 94x28 (frame 74).
+ * 1.0.5 (ning): status row up and ~12% smaller -- root 83x25,
+ * frame 65x25, nub 4x12, bolt still outside the frame, digits
+ * Montserrat 16 ("100" is ~27 px, the frame's inner width 59).
+ * The root size never changes with state, so the centred row
+ * does not jump when the bolt appears. */
+/* 1.0.6 (ning): the badge icon copied as-is, scaled 360->466
+ * (x1.294): root 52x20 -> 67x26, frame 46 -> 60, nub 4x10 -> 5x13,
+ * bolt back INSIDE the frame's left edge in the badge's yellow,
+ * digits shift right of it while charging, segment colours back.
+ * Digits Montserrat 20 (badge 14 x1.294 = 18, not enabled here).
+ * 1.0.7 (ning, photo of 1.0.6): that copy brought the badge's
+ * COLOURS back and stayed too small against the 74 px time (26 px
+ * is 0.35 of it; the badge's battery is ~0.55 of its time). The
+ * badge's shapes and proportions stay, scaled x32/26: root 83x32,
+ * frame 74, nub 6x16, bolt inside the frame's left edge, digits
+ * Montserrat 28 (enabled; "100" is ~48 px, the frame's inner
+ * width 68, and right-shifted clear of the bolt while charging).
+ * Colour is monochrome white throughout -- frame, nub, bolt and
+ * digits -- no segment colours, no yellow bolt. */
+/* 1.0.9 (ning): his two reference icons as A8 masks, drawn
+ * white: Wi-Fi two thick arcs over a solid sector; solid bolt. */
+/* 1.0.12 (ning): round-cap Wi-Fi -- three smooth arc bars with
+ * semicircular ends over a round dot (his enlarged preview),
+ * no sharp rectangular cut edges. A8 masks, drawn white. */
+/* 1.0.13 (ning): Wi-Fi three bars -- the two upper round-cap
+ * arcs stay, the dot and inner arc merge into one solid sector
+ * (fan) below. A8 mask, drawn white, 36x24. */
+/* 1.0.14 (ning): Wi-Fi and charging bolt cut directly from the
+ * reference images he supplied (two thick arcs over a sector;
+ * solid bolt), replacing the hand-drawn masks. Wi-Fi stays
+ * white in three signal parts; the bolt is his blue. */
+static const uint8_t s_wifi_sector_bits[864] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 75, 104, 102, 72, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 116, 228, 255, 255, 255, 255, 226, 106, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 104, 255, 255, 252, 251, 251, 253, 255, 255, 80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 107, 255, 248, 255, 255, 255, 255, 249, 255, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 159, 255, 251, 255, 255, 251, 255, 144, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 168, 255, 249, 250, 255, 158, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 173, 255, 255, 158, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 124, 110, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+static const lv_image_dsc_t s_wifi_sector = { .header = { .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_A8, .w = 36, .h = 24, .stride = 36 }, .data_size = 864, .data = s_wifi_sector_bits };
+static const uint8_t s_wifi_mid_bits[864] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 49, 92, 128, 143, 143, 125, 91, 51, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 35, 133, 214, 254, 255, 255, 255, 255, 255, 255, 255, 213, 131, 36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 132, 240, 255, 255, 255, 251, 250, 249, 249, 250, 251, 255, 255, 255, 240, 131, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 38, 203, 255, 255, 251, 251, 251, 255, 255, 255, 255, 255, 255, 251, 251, 251, 255, 255, 202, 34, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 204, 255, 250, 253, 252, 255, 255, 249, 220, 201, 200, 219, 248, 255, 255, 252, 254, 249, 255, 188, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 22, 245, 250, 250, 255, 255, 216, 117, 45, 0, 0, 0, 0, 44, 119, 222, 255, 254, 249, 250, 230, 11, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 156, 255, 255, 250, 126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13, 137, 255, 255, 255, 138, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 119, 151, 55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 75, 161, 113, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+static const lv_image_dsc_t s_wifi_mid = { .header = { .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_A8, .w = 36, .h = 24, .stride = 36 }, .data_size = 864, .data = s_wifi_mid_bits };
+static const uint8_t s_wifi_outer_bits[864] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 26, 72, 122, 156, 179, 190, 191, 182, 162, 130, 80, 35, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 25, 99, 179, 232, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 242, 192, 115, 37, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 35, 147, 237, 255, 255, 255, 254, 252, 250, 250, 250, 250, 250, 250, 252, 254, 255, 255, 255, 246, 160, 46, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 125, 238, 255, 255, 252, 251, 250, 252, 255, 255, 255, 255, 255, 255, 255, 255, 253, 251, 251, 251, 255, 255, 246, 142, 17, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 46, 201, 255, 255, 251, 252, 252, 255, 255, 255, 247, 220, 195, 184, 185, 196, 222, 246, 255, 255, 255, 252, 252, 251, 255, 255, 217, 65, 0, 0, 0, 0,
+    0, 0, 0, 78, 239, 255, 251, 254, 252, 255, 255, 232, 157, 85, 34, 0, 0, 0, 0, 0, 0, 32, 82, 157, 231, 255, 255, 252, 254, 251, 255, 250, 96, 0, 0, 0,
+    0, 0, 66, 252, 255, 252, 254, 254, 255, 224, 112, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21, 111, 222, 255, 254, 254, 253, 255, 255, 74, 0, 0,
+    0, 0, 170, 253, 250, 252, 255, 255, 144, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 137, 254, 255, 252, 250, 252, 170, 0, 0,
+    0, 0, 128, 255, 255, 255, 233, 75, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 72, 231, 255, 255, 255, 122, 0, 0,
+    0, 0, 13, 159, 237, 188, 41, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40, 188, 236, 158, 11, 0, 0,
+    0, 0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+static const lv_image_dsc_t s_wifi_outer = { .header = { .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_A8, .w = 36, .h = 24, .stride = 36 }, .data_size = 864, .data = s_wifi_outer_bits };
+static const uint8_t s_bolt_mask_bits[384] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 35, 11, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 2, 0, 43, 131, 7, 0, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 2, 0, 13, 191, 142, 0, 2, 0, 0, 0,
+    0, 0, 0, 0, 0, 1, 1, 3, 153, 255, 97, 0, 2, 0, 0, 0,
+    0, 0, 0, 0, 0, 2, 0, 120, 255, 243, 59, 0, 2, 0, 0, 0,
+    0, 0, 0, 0, 2, 0, 85, 247, 254, 220, 33, 0, 2, 0, 0, 0,
+    0, 0, 0, 1, 0, 57, 228, 255, 255, 191, 11, 0, 1, 0, 0, 0,
+    0, 0, 1, 0, 22, 198, 255, 251, 255, 158, 3, 3, 3, 3, 1, 0,
+    0, 1, 1, 6, 154, 255, 252, 253, 255, 119, 0, 0, 0, 0, 0, 0,
+    0, 2, 0, 108, 253, 253, 254, 255, 255, 168, 102, 104, 103, 90, 43, 0,
+    2, 0, 59, 235, 255, 254, 255, 255, 255, 255, 255, 255, 255, 241, 75, 0,
+    0, 26, 201, 255, 253, 255, 255, 255, 255, 254, 253, 252, 254, 123, 0, 0,
+    7, 159, 255, 253, 255, 255, 255, 255, 255, 255, 253, 255, 180, 9, 0, 0,
+    75, 230, 245, 250, 250, 250, 255, 255, 255, 253, 255, 227, 45, 0, 2, 0,
+    23, 47, 61, 78, 90, 111, 233, 255, 253, 253, 252, 97, 0, 2, 0, 0,
+    0, 0, 0, 0, 20, 77, 238, 255, 252, 255, 155, 6, 2, 1, 0, 0,
+    1, 2, 2, 3, 10, 112, 254, 253, 255, 204, 23, 0, 1, 0, 0, 0,
+    0, 0, 0, 1, 3, 135, 255, 253, 240, 71, 0, 2, 0, 0, 0, 0,
+    0, 0, 1, 0, 1, 167, 254, 255, 124, 0, 2, 0, 0, 0, 0, 0,
+    0, 0, 1, 0, 15, 202, 255, 186, 16, 1, 1, 0, 0, 0, 0, 0,
+    0, 0, 2, 0, 49, 245, 224, 45, 0, 2, 0, 0, 0, 0, 0, 0,
+    0, 0, 3, 0, 98, 249, 75, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 2, 0, 123, 129, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 55, 14, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+static const lv_image_dsc_t s_bolt_mask = { .header = { .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_A8, .w = 16, .h = 24, .stride = 16 }, .data_size = 384, .data = s_bolt_mask_bits };
+
+#define BATT_ICON_W 88   /* 1.0.15 (ning): bolt gap opened +4 px (preview) */
+#define BATT_ICON_H 24
+#define BATT_FRAME_W 62
+#define BATT_FILL_W 52
+#define BATT_NUM_W 56
+#define BATT_NUM_H 22
+#define BATT_NUM_X 3
+#define BATT_NUM_Y 1
+#define BATT_NUM_CHG_X 3    /* bolt outside: digits never shift */
+#define BATT_NUM_CHG_W 56
 
 lv_obj_t *muse_battery_icon_create(lv_obj_t *parent)
 {
@@ -2846,47 +3676,53 @@ lv_obj_t *muse_battery_icon_create(lv_obj_t *parent)
     lv_obj_remove_style_all(frame);
     lv_obj_set_size(frame, BATT_FRAME_W, BATT_ICON_H);
     lv_obj_set_pos(frame, 0, 0);
-    lv_obj_set_style_bg_opa(frame, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(frame, 2, 0);
-    lv_obj_set_style_radius(frame, 5, 0);
+    /* 1.42 (ning): back to the original battery shape (radius 6 rounded
+     * frame + 5x12 nub, exactly the 1.0.7-1.40 outline geometry), only the
+     * inside is now solid white instead of hollow -- the level is told by
+     * the black knockout digits; only the charging bolt is coloured. */
+    lv_obj_set_style_bg_opa(frame, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(frame, lv_color_hex(0xffffff), 0);
+    lv_obj_set_style_border_width(frame, 0, 0);
+    lv_obj_set_style_radius(frame, 6, 0);
     lv_obj_set_style_pad_all(frame, 0, 0);
     lv_obj_remove_flag(frame, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *nub = lv_obj_create(root);
     lv_obj_remove_style_all(nub);
-    lv_obj_set_size(nub, 4, 10);
-    lv_obj_set_pos(nub, BATT_FRAME_W + 1, 5);
+    lv_obj_set_size(nub, 5, 12);
+    lv_obj_set_pos(nub, BATT_FRAME_W + 1, 6);
     lv_obj_set_style_bg_opa(nub, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(nub, 1, 0);
+    lv_obj_set_style_bg_color(nub, lv_color_hex(0xffffff), 0);
+    lv_obj_set_style_radius(nub, 2, 0);
     lv_obj_remove_flag(nub, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *fill = lv_obj_create(root);
     lv_obj_remove_style_all(fill);
-    lv_obj_set_size(fill, 0, BATT_ICON_H - 6);
-    lv_obj_set_pos(fill, 3, 3);
+    lv_obj_set_size(fill, 0, BATT_ICON_H - 10);
+    lv_obj_set_pos(fill, 5, 5);
     lv_obj_set_style_bg_opa(fill, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(fill, 3, 0);
     lv_obj_remove_flag(fill, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
     /* Charging bolt inside the frame's left edge, as a polyline.
      * The points must outlive the object (LVGL keeps the pointer). */
-    static const lv_point_precise_t bolt_pts[] = {
-        { 11, 3 }, { 5, 11 }, { 9, 11 }, { 5, 17 },
-    };
-    lv_obj_t *bolt = lv_line_create(root);
-    lv_line_set_points(bolt, bolt_pts, 4);
-    lv_obj_set_size(bolt, BATT_ICON_W, BATT_ICON_H);
-    lv_obj_set_pos(bolt, 0, 0);
-    lv_obj_set_style_line_width(bolt, 2, 0);
-    lv_obj_set_style_line_color(bolt, lv_color_hex(0xffe600), 0);
-    lv_obj_set_style_line_rounded(bolt, true, 0);
+    /* Badge bolt inside the frame's left edge, the 1.0.6 points
+     * scaled x32/26, monochrome white (1.0.7, not badge yellow). */
+    /* 1.0.8 (ning): badge bolt shape (11,3)(5,11)(9,11)(5,17)
+     * scaled x1.2, OUTSIDE the frame right of the nub. */
+    /* 1.0.9: ning's solid bolt, outside the frame right of nub. */
+    lv_obj_t *bolt = lv_image_create(root);
+    lv_image_set_src(bolt, &s_bolt_mask);
+    lv_obj_set_pos(bolt, BATT_ICON_W - 16, 0);
+    lv_obj_set_style_image_recolor(bolt, lv_color_hex(0x54b9fd), 0);   /* 1.0.14: ning's blue bolt */
+    lv_obj_set_style_image_recolor_opa(bolt, LV_OPA_COVER, 0);
     lv_obj_remove_flag(bolt, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-    /* The digits, inside the hollow frame (v27): segment-coloured
-     * on black, no pill, no fill behind them. */
-    lv_obj_t *num = make_label(root, &lv_font_montserrat_14, 0xffffff);
-    lv_obj_set_size(num, 32, 16);
-    lv_obj_set_pos(num, 7, 2);
+    /* The digits, inside the hollow frame (v27): white on black
+     * (monochrome, 1.0.7), no pill, no fill behind them. */
+    lv_obj_t *num = make_label(root, &lv_font_montserrat_20, 0xffffff);
+    lv_obj_set_size(num, BATT_NUM_W, BATT_NUM_H);
+    lv_obj_set_pos(num, BATT_NUM_X, BATT_NUM_Y);
     lv_obj_set_style_bg_opa(num, LV_OPA_TRANSP, 0);
     lv_obj_set_style_text_align(num, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_remove_flag(num, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
@@ -2901,10 +3737,16 @@ void muse_battery_icon_update(lv_obj_t *icon)
     if (!icon) return;
     muse_power_t p = muse_state_power();
     int pct = p.battery_pct;
-    /* Touch styles only on a shown-state change: the face calls
-     * this every second, the printer page every two, and a style
-     * set invalidates its area even when nothing moved. */
-    int key = ((pct + 2) << 2) | (p.charging ? 2 : 0) | (p.usb ? 1 : 0);
+    /* 1.40 (ning): four tiers on this icon too -- <=20 % red, 21-60 % orange,
+     * 61-99 % green, full (100 % or the charger's done flag) bright green.
+     * The 1.38 palette went into muse_home.c's battery, but the plush 1.75
+     * top row is built by THIS function, which was still monochrome white
+     * (plus the fixed blue bolt 1.0.14) -- so charging never changed colour.
+     * Frame, nub, digits and bolt all take the tier colour now. */
+    bool full = pct >= 100 || (pct >= 0 && p.usb && p.charge_done);
+    int tier = pct < 0 ? 0 : pct <= 20 ? 0 : pct <= 60 ? 1 : !full ? 2 : 3;
+    int key = ((pct + 2) << 5) | (tier << 3) | (p.charge_done ? 4 : 0) |
+              (p.charging ? 2 : 0) | (p.usb ? 1 : 0);
     if (lv_obj_get_user_data(icon) == (void *)(intptr_t)key) return;
     lv_obj_set_user_data(icon, (void *)(intptr_t)key);
 
@@ -2924,39 +3766,47 @@ void muse_battery_icon_update(lv_obj_t *icon)
         lv_obj_set_size(num, BATT_ICON_W, BATT_ICON_H);
         lv_obj_set_pos(num, 0, 1);
         lv_obj_set_style_bg_opa(num, LV_OPA_TRANSP, 0);
-        muse_theme_set_style_text_color(num, lv_color_hex(COLOR_DIM), 0);
+        muse_theme_set_style_text_color(num, lv_color_hex(0x8a8a8a), 0);
         lv_label_set_text(num, p.usb ? "USB" : "");
         return;
     }
     if (pct > 100) pct = 100;
+    /* 1.41 (ning): the battery body stays white solid and the digits stay
+     * knockout black (cutout look) at EVERY level; only the charging bolt
+     * takes the tier colour (<=20 red, 21-60 orange, 61-99 green, full
+     * bright green). */
     static const uint32_t seg_color[4] = { 0xe53935, 0xfb8c00, 0x43a047, 0x2ee66b };
-    uint32_t c = seg_color[pct <= 20 ? 0 : pct <= 60 ? 1 : pct <= 80 ? 2 : 3];
+    uint32_t c = seg_color[tier];
     lv_obj_remove_flag(icon, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(frame, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(nub, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(fill, LV_OBJ_FLAG_HIDDEN);   /* v27: hollow, no fill */
     lv_obj_set_flag(bolt, LV_OBJ_FLAG_HIDDEN, !p.charging);
-    lv_obj_set_size(num, 32, 16);
+    lv_obj_set_size(num, p.charging ? BATT_NUM_CHG_W : BATT_NUM_W, BATT_NUM_H);
     lv_obj_set_style_bg_opa(num, LV_OPA_TRANSP, 0);
-    /* Charging: digits shift right of the bolt, still inside. */
-    lv_obj_set_pos(num, p.charging ? 12 : 7, 2);
-    muse_theme_set_style_text_color(num, lv_color_hex(c), 0);
+    /* Charging: digits shift right of the bolt, still inside the
+     * frame and clear of it ("100" at Montserrat 28 is ~48 px in
+     * the 53 px box). Root width never changes, so the centred
+     * status row does not move. */
+    lv_obj_set_pos(num, p.charging ? BATT_NUM_CHG_X : BATT_NUM_X, BATT_NUM_Y);
+    muse_theme_set_style_text_color(num, lv_color_hex(0x000000), 0);   /* 1.41: knockout digits */
     lv_label_set_text_fmt(num, "%d", pct);   /* digits only, no % */
-    lv_obj_set_style_border_color(frame, lv_color_hex(c), 0);
-    lv_obj_set_style_bg_color(nub, lv_color_hex(c), 0);
+    lv_obj_set_style_bg_color(frame, lv_color_hex(0xffffff), 0);
+    lv_obj_set_style_bg_color(nub, lv_color_hex(0xffffff), 0);
+    lv_obj_set_style_image_recolor(bolt, lv_color_hex(c), 0);   /* 1.41: only the bolt is coloured */
 }
 
 
-/* v28 Wi-Fi icon (ning): coloured like the battery beside it and
- * about the same size (36x20 root vs the battery's 52x20, same
- * height). Three fan arcs + a dot drawn with LVGL lines, no font
- * glyph. Colour by RSSI: >= -55 dBm green (strong), -56..-70
- * yellow (medium), < -70 red (weak); disconnected grey;
- * connecting/failed blinks red. Shared by the face status row and
- * the printer page; nothing clickable, pull-down falls through.
- * Children: 0..2 arcs (inner to outer), 3 dot. */
-#define WIFI_ICON_W 36
-#define WIFI_ICON_H 20
+/* 1.0.6 (ning): badge Wi-Fi copied as-is, scaled 360->466
+ * (x1.294): root 36x20 -> 47x26, three line arcs + dot, badge
+ * colours by RSSI (green/yellow/red, grey off, red blink
+ * connecting) and lit-arc count by band. Children: 0..2 arcs
+ * (inner to outer), 3 dot.
+ * 1.0.7 (ning): same badge shapes scaled x32/26 to 58x32, but
+ * monochrome -- lit arcs and the dot white, unlit arcs grey,
+ * off/connecting grey/white blink; no green/yellow/red. */
+#define WIFI_ICON_W 36   /* 1.0.10: narrower, compact fan */
+#define WIFI_ICON_H 24
 
 lv_obj_t *muse_wifi_icon_create(lv_obj_t *parent)
 {
@@ -2971,27 +3821,19 @@ lv_obj_t *muse_wifi_icon_create(lv_obj_t *parent)
     lv_obj_set_style_pad_all(root, 0, 0);
     lv_obj_remove_flag(root, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-    static const lv_point_precise_t arc_pts[3][7] = {
-        { {14,13}, {15,12}, {16,11}, {18,11}, {20,11}, {21,12}, {22,13} },
-        { {10,9}, {12,7}, {15,6}, {18,6}, {21,6}, {24,7}, {26,9} },
-        { {7,6}, {10,3}, {14,2}, {18,1}, {22,2}, {26,3}, {29,6} },
+    /* 1.0.13 (ning): three bars. Children: 0 sector (fan),
+     * 1 mid arc, 2 outer arc; strength lights them in that
+     * order (band 1 = sector only). */
+    static const lv_image_dsc_t *const parts[3] = {
+        &s_wifi_sector, &s_wifi_mid, &s_wifi_outer,
     };
     for (int i = 0; i < 3; i++) {
-        lv_obj_t *arc = lv_line_create(root);
-        lv_line_set_points(arc, arc_pts[i], 7);
-        lv_obj_set_size(arc, WIFI_ICON_W, WIFI_ICON_H);
-        lv_obj_set_pos(arc, 0, 0);
-        lv_obj_set_style_line_width(arc, 3, 0);
-        lv_obj_set_style_line_rounded(arc, true, 0);
-        lv_obj_remove_flag(arc, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t *part = lv_image_create(root);
+        lv_image_set_src(part, parts[i]);
+        lv_obj_set_pos(part, 0, 0);
+        lv_obj_set_style_image_recolor_opa(part, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(part, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     }
-    lv_obj_t *dot = lv_obj_create(root);
-    lv_obj_remove_style_all(dot);
-    lv_obj_set_size(dot, 5, 5);
-    lv_obj_set_pos(dot, 16, 15);
-    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-    lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
     muse_wifi_icon_update(root);   /* right from the first frame */
     return root;
@@ -3007,20 +3849,46 @@ void muse_wifi_icon_update(lv_obj_t *icon)
     int band;   /* cache key: only touch styles on a shown change */
     if (w.state == MUSE_WIFI_CONNECTED) {
         band = w.rssi >= -55 ? 3 : w.rssi >= -70 ? 2 : 1;
-        c = band == 3 ? 0x2ee66b : band == 2 ? 0xffd600 : 0xe53935;
+        c = 0xffffff;   /* 1.0.7: monochrome; strength is the lit-arc count */
     } else if (w.state == MUSE_WIFI_CONNECTING || w.state == MUSE_WIFI_FAILED) {
         band = 4 + (int)((lv_tick_get() / 500) % 2);   /* blink */
-        c = band == 4 ? 0xe53935 : 0x555555;
+        c = band == 4 ? 0xffffff : 0x555555;
     } else {
         band = 0;   /* off / no network / not nearby */
         c = 0x555555;
     }
     if (lv_obj_get_user_data(icon) == (void *)(intptr_t)(band + 1)) return;
     lv_obj_set_user_data(icon, (void *)(intptr_t)(band + 1));
+    /* Badge: strength by lit arcs -- band 3 lights all three,
+     * 2 the inner two, 1 only the inner; unlit arcs dim grey.
+     * Blink/off bands light all. */
+    int lit = (band >= 1 && band <= 3) ? band : 3;   /* 1.0.13: three bars */
     for (int i = 0; i < 3; i++)
-        lv_obj_set_style_line_color(lv_obj_get_child(icon, i), lv_color_hex(c), 0);
-    lv_obj_set_style_bg_color(lv_obj_get_child(icon, 3), lv_color_hex(c), 0);
+        lv_obj_set_style_image_recolor(lv_obj_get_child(icon, i),
+                                       lv_color_hex(i < lit ? c : 0x444444), 0);
 }
+
+#if CONFIG_MUSE_PLUSH175
+/* 1.0.7 (ning): the turn dot (muse_turn_dot.h) is flush-painted at
+ * top centre (233,23) r8, box x224-244 y14-32 -- on the plush home
+ * s_avatar_up stays false, so thinking/responding shows it right
+ * where the status row sits, over the battery's left edge. This
+ * transparent spacer sits between Wi-Fi and battery and opens
+ * (plush_status_layout_sync) while the dot shows, so the icons
+ * part around it and the dot stays whole; it closes after. The
+ * -4 px side margins cancel the extra flex gap, so at width 0 the
+ * pair is exactly Wi-Fi + 8 + battery, centred, as before. */
+static void make_dot_spacer(lv_obj_t *parent)
+{
+    lv_obj_t *sp = lv_obj_create(parent);
+    lv_obj_remove_style_all(sp);
+    lv_obj_set_size(sp, 0, 24);
+    lv_obj_set_style_margin_left(sp, -4, 0);
+    lv_obj_set_style_margin_right(sp, -4, 0);
+    lv_obj_remove_flag(sp, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    s_plush_dot_spacer = sp;
+}
+#endif
 
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 /* Here rather than at the top, after the last assert: builds without the
@@ -3029,6 +3897,50 @@ void muse_wifi_icon_update(lv_obj_t *icon)
 #include "muse_wakeword_glue.h"
 static lv_obj_t *s_listen_icon;   /* status line: "Hey Muse" listening is on */
 static int s_shown_listen = -1;   /* 0 hidden, 1 on but paused, 2 listening */
+#endif
+
+#if CONFIG_MUSE_PLUSH175
+/* Home time/date (LVGL task, frame tick): repaint only when the
+ * minute (or the sync state) changes. No clock yet: --:-- and an
+ * empty date, never an invented time. */
+static void plush_clock_sync(void)
+{
+    if (!s_plush_time_lbl) {
+        return;
+    }
+    static int64_t shown_key = -2;
+    struct tm tm;
+    bool ok = muse_clock_local(&tm);
+    int64_t key = ok ? ((int64_t)tm.tm_yday << 16) | (tm.tm_hour << 8) | tm.tm_min
+                     : -1;
+    if (key == shown_key) {
+        return;
+    }
+    shown_key = key;
+    if (!ok) {
+        lv_label_set_text(s_plush_time_lbl, "--:--");
+        lv_label_set_text(s_plush_date_lbl, "");
+        return;
+    }
+    int hour = tm.tm_hour;
+    if (!muse_clock_24h()) {
+        hour %= 12;
+        if (hour == 0) hour = 12;
+    }
+    lv_label_set_text_fmt(s_plush_time_lbl, "%02d:%02d", hour, tm.tm_min);
+    static const char *const WEEKDAY[7] = {
+        "周日", "周一", "周二", "周三", "周四", "周五", "周六",
+    };
+    lv_label_set_text_fmt(s_plush_date_lbl, "%d月%d日 %s",
+                          tm.tm_mon + 1, tm.tm_mday,
+                          WEEKDAY[tm.tm_wday >= 0 && tm.tm_wday < 7 ? tm.tm_wday : 0]);
+    /* Label widths changed: keep both centred on the circle.
+     * 1.0.3 ink targets (preview, 466 panel): time ink y56-110,
+     * date ink y135-159; the label tops sit at 56 / 134 (the date
+     * font's ink starts 1 px into its line box). */
+    lv_obj_align(s_plush_time_lbl, LV_ALIGN_TOP_MID, 0, 56);
+    lv_obj_align(s_plush_date_lbl, LV_ALIGN_TOP_MID, 0, 134);
+}
 #endif
 
 static void build_screen(void)
@@ -3115,6 +4027,14 @@ static void build_screen(void)
         }
     }
 
+#if CONFIG_MUSE_PLUSH175
+    if (true) {
+        /* 1.0.2 (ning): no progress/status ring on the plush home --
+         * the blue arc sat on the character. The character, the
+         * state word and the captions show the turn; the red mic
+         * ring (muse_mic_ring.h) is a separate element and stays. */
+    } else
+#endif
     if (s_home) {
         /* No progress ring or bar: the avatar shows the turn, and nothing at
          * the edge competes with the red mic ring. */
@@ -3174,12 +4094,22 @@ static void build_screen(void)
     s_face_bg = lv_image_create(face);
     lv_obj_remove_flag(s_face_bg, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(s_face_bg, LV_OBJ_FLAG_HIDDEN);
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.4: TOP_LEFT, never CENTER -- lv_obj_set_pos only changes the
+     * align offsets, so CENTER + set_pos(75,202) landed the character
+     * at (150,303), clipped at the bottom right (ning's photo). */
+    lv_obj_align(s_face_bg, LV_ALIGN_TOP_LEFT, MUSE_PLUSH_X, MUSE_PLUSH_Y);
+#else
     lv_obj_align(s_face_bg, LV_ALIGN_CENTER, 0, 0);
+#endif
 
     /* The character. */
     muse_image_init();
     s_canvas = lv_image_create(face);
     lv_image_set_src(s_canvas, &s_muse_src);
+#if CONFIG_MUSE_PLUSH175
+    lv_obj_add_flag(s_canvas, LV_OBJ_FLAG_HIDDEN);   /* pixel theme deleted (1.0.2) */
+#endif
     lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, s_big_y);
     s_muse_y = s_big_y;
     lv_obj_add_flag(s_canvas, LV_OBJ_FLAG_CLICKABLE);
@@ -3191,9 +4121,15 @@ static void build_screen(void)
         /* The canvas's black corners reach the bezel; keep the ring on top. */
         lv_obj_move_foreground(s_ring);
     }
+#if CONFIG_MUSE_PLUSH175
+    /* Test 1.0: no round buttons on the home -- no speaker circle, no
+     * mic/power key icons. Talk stays on the Boot key / face hold,
+     * volume on the vertical swipe. */
+#else
     if (!s_home) {
         build_button_icons(face);   /* the home has its own buttons; rim hints stay (build_overlays) */
     }
+#endif
 
     /* Status line: connectivity icons + power. */
     lv_obj_t *status = lv_obj_create(face);
@@ -3205,11 +4141,24 @@ static void build_screen(void)
     lv_obj_set_style_pad_column(status, s_small ? 4 : 8, 0);
     /* v29: icon row y26 (was 20, hard against the top rim and the
      * state word below it); state/name/call rows drop with it. */
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.7: Wi-Fi 58 + 8 + battery 83 = 149 wide, 32 tall, centred
+     * as a pair at y17 (1.0.6's y12 sat under the red mic ring and
+     * against the rim). The ring and the turn dot move it from
+     * here -- plush_status_layout_sync. */
+    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 20);
+    s_plush_status_row = status;
+#else
     lv_obj_align(status, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 40 : s_small ? 1 : 26 + s_dy);
+#endif
 #if CONFIG_MUSE_ROTATE175
     s_status_row = status;
 #endif
+#if CONFIG_MUSE_PLUSH175
+    s_mute_icon = NULL;   /* 1.0.4: status row is Wi-Fi + battery only */
+#else
     s_mute_icon = muse_board->audio_init && !s_home ? make_label(status, &lv_font_montserrat_14, COLOR_DIM) : NULL;
+#endif
 #if CONFIG_MUSE_ROTATE175
     /* 1.01 (ning): Wi-Fi left, battery right -- their original sides
      * (v61 swapped them flanking its centred mic). The Hey Muse
@@ -3220,6 +4169,9 @@ static void build_screen(void)
      * (update_status). The Boot/talk mic stays on its key. */
     s_wifi_icon = muse_wifi_icon_create(status);   /* v28: coloured, battery-sized */
     if (!s_wifi_icon) s_wifi_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
+#if CONFIG_MUSE_PLUSH175
+    make_dot_spacer(status);   /* 1.0.7: opens for the turn dot */
+#endif
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     s_listen_icon = make_mic(status, 20);
     lv_obj_add_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN);
@@ -3229,11 +4181,22 @@ static void build_screen(void)
     if (!s_battery_icon) {
         s_power_lbl = make_label(status, &lv_font_unscii_8, COLOR_DIM);
     }
+#if CONFIG_MUSE_PLUSH175
     s_ble_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
+    lv_obj_add_flag(s_ble_icon, LV_OBJ_FLAG_HIDDEN);
+#else
+    s_ble_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
+#endif
 #else
     s_wifi_icon = muse_wifi_icon_create(status);   /* v28: coloured, battery-sized */
     if (!s_wifi_icon) s_wifi_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
+#if CONFIG_MUSE_PLUSH175
+    make_dot_spacer(status);   /* 1.0.7: opens for the turn dot */
     s_ble_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
+    lv_obj_add_flag(s_ble_icon, LV_OBJ_FLAG_HIDDEN);
+#else
+    s_ble_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
+#endif
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     /* Whenever the wake word is on, so it's never listening unseen. */
     s_listen_icon = make_mic(status, s_small ? 10 : 14);
@@ -3252,7 +4215,13 @@ static void build_screen(void)
     s_state_lbl = make_label(face, s_small ? &lv_font_unscii_8 : &lv_font_montserrat_20, 0xffffff);
     lv_obj_set_style_text_letter_space(s_state_lbl, s_small ? 1 : 0, 0);
     /* v29 kept: Ready at 58, clear of the icons (v30: unchanged). */
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.3: under the date (ink ends 159), clear of the character's
+     * head (ink from ~216, frame top 202). */
+    lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, 176);
+#else
     lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 64 : s_small ? 22 : 58 + s_dy);
+#endif
     lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, s_small && !s_tall && s_h < 200);
 
     /* This gadget's own name, dim under the state while it's unpaired: with
@@ -3274,6 +4243,23 @@ static void build_screen(void)
     /* Same rule as the state label: a square 128 px screen centres Muse over
      * these rows, so there's nowhere to put this without covering the face. */
     lv_obj_set_flag(s_name_lbl, LV_OBJ_FLAG_HIDDEN, s_small && !s_tall && s_h < 200);
+#if CONFIG_MUSE_PLUSH175
+    /* Plush home header at the preview's proportions (1.0.3; ning:
+     * 1.0.2's time was far too small and the character too big),
+     * top to bottom: status row (y17, 32 tall since 1.0.7; the mic
+     * ring drops it to y24, the turn dot parts the icons), big time
+     * (Montserrat Medium 74, ink y56-110), date (CJK font Medium 26,
+     * ink y135-159), state (y176); the character's 316x264 frame
+     * starts at y202, its ink at ~216. The gadget name gives its
+     * row to the clock (it is empty once paired anyway). */
+    lv_obj_add_flag(s_name_lbl, LV_OBJ_FLAG_HIDDEN);
+    s_plush_time_lbl = make_label(face, &muse_font_plush_time_74, 0xffffff);
+    lv_label_set_text(s_plush_time_lbl, "--:--");
+    lv_obj_align(s_plush_time_lbl, LV_ALIGN_TOP_MID, 0, 56);
+    s_plush_date_lbl = make_label(face, &muse_font_plush_date_26, COLOR_CAPTION);
+    lv_label_set_text(s_plush_date_lbl, "");
+    lv_obj_align(s_plush_date_lbl, LV_ALIGN_TOP_MID, 0, 134);
+#endif
     if (s_home) {
         /* The home's date / state line says these (muse_home.c). */
         lv_obj_add_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN);
@@ -3387,11 +4373,30 @@ static void build_screen(void)
         return;
     }
     /* Fixed height: a longer caption ends in dots rather than growing into the ring. */
+#if CONFIG_MUSE_PLUSH175
+    muse_theme_set_style_bg_color(s_caption_lbl, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_caption_lbl, LV_OPA_60, 0);
+    lv_obj_set_style_radius(s_caption_lbl, LV_RADIUS_CIRCLE, 0);   /* 1.0.11 capsule: semicircular ends, straight middle (ning) */
+    lv_obj_set_style_pad_hor(s_caption_lbl, 18, 0);
+    lv_obj_set_style_pad_ver(s_caption_lbl, 7, 0);
+    lv_obj_set_size(s_caption_lbl, CAPTION_W + 36, cap_h + 14);
+#else
     lv_obj_set_size(s_caption_lbl, CAPTION_W, cap_h);
+#endif
     lv_obj_set_style_text_line_space(s_caption_lbl, CAPTION_LINE_SPACE, 0);
     lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_DOTS);
+#if CONFIG_MUSE_PLUSH175
+    lv_obj_align(s_caption_lbl, LV_ALIGN_CENTER, 0, cap_top + cap_h / 2 + 12);   /* below the chest */
+#else
     lv_obj_align(s_caption_lbl, LV_ALIGN_CENTER, 0, cap_top + cap_h / 2);
+#endif
 
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.11 (ning): the old level meter -- the row of dark blocks
+     * at the character's neck above the caption -- is deleted, not
+     * hidden. The red-ring waveform is the only level display. */
+    s_meter_visible = false;
+#else
     /* Chunky level meter. */
     int span = METER_SEGS * (METER_SEG_PX + METER_GAP_PX) - METER_GAP_PX;
     for (int i = 0; i < METER_SEGS; i++) {
@@ -3405,6 +4410,7 @@ static void build_screen(void)
         lv_obj_align(seg, LV_ALIGN_CENTER, x, meter_y);
         s_meter[i] = seg;
     }
+#endif
 
     build_answer(face, ring_in);
 }
@@ -3478,11 +4484,15 @@ static bool double_tap_feed(lv_event_code_t code, const char *where)
 static void on_cover_event(lv_event_t *e)
 {
 #if CONFIG_MUSE_BAMBU175
-    /* 1.19: true dark wakes on double-tap only (plugged, or battery
-     * with the opt-in switch keeping touch scanning). Single tap,
-     * long press and slides stay dark. */
+    /* 1.19: true dark wakes on double-tap only; single tap, long
+     * press and slides stay dark. 1.29: plugged in only -- on battery
+     * the display/touch/LVGL pause is forced (muse_input.c), so no
+     * touch event should even arrive here; the gate keeps a tap that
+     * lands before the pause engages from waking it anyway. The
+     * screen-off clock face keeps its own double-tap (on_clock_event),
+     * battery included, while the face is lit. */
     if (muse_state_asleep()) {
-        if (double_tap_feed(lv_event_get_code(e), "cover")) {
+        if (!muse_state_on_battery() && double_tap_feed(lv_event_get_code(e), "cover")) {
             muse_state_set_asleep(false);
             lv_obj_set_style_bg_opa(s_cover, LV_OPA_TRANSP, 0);
             lv_obj_add_flag(s_cover, LV_OBJ_FLAG_HIDDEN);
@@ -3582,10 +4592,26 @@ static void face_bg_sync(void)
     if (next) {
         s_face_bg_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
         s_face_bg_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+#if CONFIG_MUSE_PLUSH175
+        /* The borrowed plush buffer is one frame (316x264 since
+         * 1.0.3), placed centred/flush-bottom on the 466 panel --
+         * not a full-panel picture (that was 434 KB of PSRAM). */
+        bool borrowed = next == s_face_bg_borrowed;
+        int bw = borrowed ? MUSE_PLUSH_FRAME_W : s_w;
+        int bh = borrowed ? MUSE_PLUSH_FRAME_H : s_h;
+        s_face_bg_dsc.header.w = bw;
+        s_face_bg_dsc.header.h = bh;
+        s_face_bg_dsc.header.stride = bw * sizeof(uint16_t);
+        s_face_bg_dsc.data_size = (size_t)bw * bh * sizeof(uint16_t);
+        if (borrowed) {
+            lv_obj_align(s_face_bg, LV_ALIGN_TOP_LEFT, MUSE_PLUSH_X, MUSE_PLUSH_Y);
+        }
+#else
         s_face_bg_dsc.header.w = s_w;
         s_face_bg_dsc.header.h = s_h;
         s_face_bg_dsc.header.stride = s_w * sizeof(uint16_t);
         s_face_bg_dsc.data_size = (size_t)s_w * s_h * sizeof(uint16_t);
+#endif
         s_face_bg_dsc.data = (const uint8_t *)next;
         lv_image_set_src(s_face_bg, NULL);
         lv_image_cache_drop(&s_face_bg_dsc);   /* the same descriptor, new pixels: nothing cached of the old */
@@ -3597,7 +4623,11 @@ static void face_bg_sync(void)
     }
     face_bg_visibility();
     lv_obj_invalidate(lv_obj_get_parent(s_face_bg));   /* the face (s_face exists only on touch boards) */
+#if CONFIG_MUSE_PLUSH175
+    if (old && old != next && old != s_face_bg_borrowed) {
+#else
     if (old && old != next) {
+#endif
         heap_caps_free(old);
     }
 }
@@ -3641,6 +4671,12 @@ const void *muse_ui_face_image(uint32_t *ver)
 
 void muse_ui_face_plain_set(uint16_t *px)
 {
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.2: no plain/avatar picture ever replaces the plush
+     * character (calls included); drop the hand-over. */
+    heap_caps_free(px);
+    return;
+#endif
     uintptr_t old = atomic_exchange(&s_face_plain_next, px ? (uintptr_t)px : FACE_BG_NONE);
     if (old > FACE_BG_NONE && old != (uintptr_t)px) {
         heap_caps_free((void *)old);   /* never shown */
@@ -3649,11 +4685,137 @@ void muse_ui_face_plain_set(uint16_t *px)
 
 void muse_ui_face_bg_set(uint16_t *px)
 {
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.2: only the borrowed plush buffer may be the face. An
+     * avatar picture or a NULL (back-to-pixel) hand-over is dropped
+     * here, so no path can fall back to the pixel theme. */
+    if (px != s_face_bg_borrowed) {
+        heap_caps_free(px);
+        return;
+    }
+#endif
     uintptr_t old = atomic_exchange(&s_face_bg_next, px ? (uintptr_t)px : FACE_BG_NONE);
+#if CONFIG_MUSE_PLUSH175
+    if (old > FACE_BG_NONE && old != (uintptr_t)px &&
+        (uint16_t *)old != s_face_bg_borrowed) {
+#else
     if (old > FACE_BG_NONE && old != (uintptr_t)px) {
+#endif
         heap_caps_free((void *)old);   /* never shown */
     }
 }
+#if CONFIG_MUSE_PLUSH175
+void muse_ui_face_bg_borrowed_set(uint16_t *px)
+{
+    s_face_bg_borrowed = px;
+    muse_ui_face_bg_set(px);
+}
+
+void muse_ui_face_bg_dirty(void)
+{
+    atomic_store(&s_face_bg_dirty_rect, -1);
+    atomic_fetch_add(&s_face_bg_handed, 1);
+    atomic_store(&s_face_bg_dirty, true);
+}
+
+void muse_ui_face_bg_dirty_rect(int x1, int y1, int x2, int y2)
+{
+    if (x2 < x1 || y2 < y1) {
+        return;   /* frame identical to the last: nothing to repaint */
+    }
+    atomic_store(&s_face_bg_dirty_rect,
+                 (int64_t)x1 | ((int64_t)y1 << 16) |
+                     ((int64_t)x2 << 32) | ((int64_t)y2 << 48));
+    atomic_fetch_add(&s_face_bg_handed, 1);
+    atomic_store(&s_face_bg_dirty, true);
+}
+
+/* 1.0.7: the last handed-over frame has been rendered by LVGL
+ * (or dropped while covered), so the decoder may write the
+ * borrowed buffer again without tearing the character. */
+bool muse_ui_face_bg_presented(void)
+{
+    return atomic_load(&s_face_bg_presented) >= atomic_load(&s_face_bg_handed);
+}
+
+/* LVGL task: a flush finished; if it carried (part of) the
+ * awaiting plush rect, LVGL is done reading the borrowed buffer
+ * for that frame. A caption/status flush elsewhere does not
+ * release it. */
+static void on_flush_finish_plush(lv_event_t *e)
+{
+    if (!s_face_bg_awaiting) {
+        return;
+    }
+    const lv_area_t *a = lv_event_get_param(e);
+    if (!a || a->x2 < s_face_bg_awaiting_rect.x1 ||
+        a->x1 > s_face_bg_awaiting_rect.x2 ||
+        a->y2 < s_face_bg_awaiting_rect.y1 ||
+        a->y1 > s_face_bg_awaiting_rect.y2) {
+        return;
+    }
+    atomic_store(&s_face_bg_presented, s_face_bg_awaiting);
+    s_face_bg_awaiting = 0;
+}
+
+bool muse_ui_face_bg_showing(void)
+{
+    return s_face_bg_buf && s_face_bg_buf == s_face_bg_borrowed &&
+           !s_dark && muse_ui_face_active();   /* replies/calls keep animating */
+}
+
+/* LVGL task, from the frame tick: a fresh plush frame landed in the
+ * borrowed buffer; invalidate only the character's lower region
+ * (muse_plush175.h geometry), and only while it is up -- under a
+ * reply page or on another tile the decode is paused anyway, and a
+ * stray dirty flag must not repaint the page over it. */
+static void face_bg_dirty_sync(void)
+{
+    if (!atomic_exchange(&s_face_bg_dirty, false)) {
+        return;
+    }
+    if (!s_face_bg || !face_bg_up()) {
+        /* Covered/dark: nothing will render this frame, so release
+         * the decoder at once instead of stalling it (1.0.7). The
+         * next shown frame repaints through the usual paths. */
+        atomic_store(&s_face_bg_presented, atomic_load(&s_face_bg_handed));
+        s_face_bg_awaiting = 0;
+        return;
+    }
+    /* 1.0.4: lv_obj_invalidate_area takes absolute panel coords, not
+     * object-relative -- {0,0,...} never intersected the character
+     * at (150,303), so fresh frames were never repainted and the
+     * character looked frozen (ning: no reaction). */
+    int64_t r = atomic_load(&s_face_bg_dirty_rect);
+    lv_area_t a = { MUSE_PLUSH_X, MUSE_PLUSH_Y,
+                    MUSE_PLUSH_X + MUSE_PLUSH_FRAME_W - 1,
+                    MUSE_PLUSH_Y + MUSE_PLUSH_FRAME_H - 1 };
+    if (r >= 0) {   /* 1.0.6: only the pixels that actually changed */
+        a.x1 = MUSE_PLUSH_X + (int)(r & 0xFFFF);
+        a.y1 = MUSE_PLUSH_Y + (int)((r >> 16) & 0xFFFF);
+        a.x2 = MUSE_PLUSH_X + (int)((r >> 32) & 0xFFFF);
+        a.y2 = MUSE_PLUSH_Y + (int)((r >> 48) & 0xFFFF);
+    }
+    s_face_bg_awaiting = atomic_load(&s_face_bg_handed);
+    s_face_bg_awaiting_rect = a;
+    lv_obj_invalidate_area(s_face_bg, &a);
+}
+
+/* WB (ning: idle micro-move stuttered 'move move move hitch'): a fast tick
+ * of its own for the plush dirty rect. The 40 ms frame tick left 0..40 ms
+ * of uneven latency before a fresh frame was even invalidated (measured 84
+ * frames / 10 s, gaps 83..120 ms). 8 ms cuts the wait to 0..8 ms; LVGL's
+ * refresh timer (LV_DEF_REFR_PERIOD 8 ms) renders it right after. */
+static void face_bg_tick_cb(lv_timer_t *t)
+{
+    /* WB wb2 power: 8 ms only while the plush face is up; when the
+     * screen-off clock (or a cover) is up, slow to 500 ms. The 8 ms
+     * timer was waking the CPU ~125 times a second the whole time the
+     * dark clock was lit (measured 68 wakeups/s overnight, slept 62%). */
+    lv_timer_set_period(t, muse_ui_face_bg_showing() ? 8 : 500);
+    face_bg_dirty_sync();
+}
+#endif
 
 static void on_image_clicked(lv_event_t *e)
 {
@@ -3679,37 +4841,1352 @@ static void notify_gone_redraw(void)
     lv_obj_invalidate(lv_layer_top());
 }
 
+/* 1.28 (ning): round push card. The card is a 444 px circle on the
+ * 466 round panel; text lives in the inscribed band (312 px wide,
+ * chord-safe at every line's height), centred. Long text does not
+ * push the card off-screen: the message sits in a 264 px viewport
+ * and auto-scrolls (ping-pong) when it overflows; tap still
+ * dismisses. Short text shrinks the viewport and centres. */
+#if CONFIG_MUSE_BAMBU175
+/* WBPUSH (2026-12-31): a push card is built twice: the interactive front
+ * instance (aliased by the s_notify_* globals) and a non-interactive
+ * preview instance that carries the next/previous card's text while the
+ * user drags, so the hand-over is seamless (same layout, same pixels). */
+typedef struct {
+    lv_obj_t *card, *head, *avatar, *name, *sub, *time;
+    lv_obj_t *title, *msg_box, *msg, *chips, *btn_ok, *btn_later, *footer;
+    lv_obj_t *opt_box;      /* WBPUSH v2: system-choice option rows (hidden on push cards) */
+    bool is_opt;            /* true while this instance shows a system choice */
+} wb_card_parts_t;
+static wb_card_parts_t s_wb_card;   /* front card */
+static wb_card_parts_t s_wb_back;   /* preview card, visible only mid-swipe */
+#endif
+static bool wb_front_is_opt(void)
+{
+#if CONFIG_MUSE_BAMBU175
+    return s_wb_card.is_opt;
+#else
+    return false;
+#endif
+}
+
+/* WB (1.0.18): long push bodies read themselves — timer-driven ping-pong
+ * (wb_autoscroll_tick), same scheme as badge wb14. The flag marks our own
+ * scroll writes; the timer pauses while the finger is down or a swipe runs. */
+#define WB_AS_PERIOD_MS 25
+#define WB_AS_WAIT_TICKS 36    /* ~0.9 s at each end */
+static bool s_as_programmatic;
+static lv_timer_t *s_as_timer;
+static int s_as_wait;
+static int s_as_dir;
+static void wb_autoscroll_restart(void)
+{
+    s_as_dir = 1;
+    s_as_wait = WB_AS_WAIT_TICKS;
+}
+
+/* 1.0.19: round-screen ceiling. The 1.75 is a 466x466 circle (R = 233): a
+ * 340-wide card with 60 px corner radius stays inside it only while
+ * sqrt((170-60)^2 + (H/2-60)^2) + 60 <= 233. At H = 364 the farthest
+ * pixel sits at 224 (9 px inside the bezel), at 430 it was 250 (> 233,
+ * corners cut off by the round panel). Anything taller scrolls inside. */
+#define WB_CARD_MAX_H 364
+/* The message viewport takes whatever the card can still hold above the
+ * chips row, measured live (title may wrap, footer shows only on multi). */
+static int32_t wb_card_view_max(wb_card_parts_t *c)
+{
+    if (!c->card || !c->head || !c->chips) return 116;
+    lv_obj_update_layout(c->head);
+    lv_obj_update_layout(c->chips);
+    int32_t used = 32 + lv_obj_get_height(c->head) + lv_obj_get_height(c->chips);   /* pad_ver 16*2 */
+    int nvis = 3;   /* head + msg_box + chips: gaps count every visible child */
+    if (c->title && !lv_obj_has_flag(c->title, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_update_layout(c->title);
+        used += lv_obj_get_height(c->title);
+        nvis++;
+    }
+    if (c->footer && !lv_obj_has_flag(c->footer, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_update_layout(c->footer);
+        used += lv_obj_get_height(c->footer);
+        nvis++;
+    }
+    used += 10 * (nvis - 1);   /* pad_row gaps between visible children */
+    int32_t vm = WB_CARD_MAX_H - used;
+    return vm < 60 ? 60 : vm;
+}
+
+#if !CONFIG_MUSE_BAMBU175
+static void notify_scroll_exec(void *obj, int32_t v)
+{
+    lv_obj_scroll_to_y((lv_obj_t *)obj, v, LV_ANIM_OFF);
+}
+#endif
+/* WB: layout one card's message viewport. On the 1.75 the ping-pong is
+ * timer-driven (wb_autoscroll_tick, badge-proven) instead of the old looping
+ * anim, which kept scrolling under the user's finger; `animate` only selects
+ * the legacy anim path on other boards. */
+static void notify_layout_parts_max(lv_obj_t *msg_box, lv_obj_t *msg, bool animate, int32_t view_max)
+{
+    if (!msg_box || !msg) return;
+    lv_obj_set_height(msg_box, LV_SIZE_CONTENT);
+    lv_obj_update_layout(msg_box);
+    int32_t full = lv_obj_get_height(msg);
+    lv_obj_set_height(msg_box, full < view_max ? full : view_max);
+#if CONFIG_MUSE_BAMBU175
+    (void)animate;
+    lv_obj_scroll_to_y(msg_box, 0, LV_ANIM_OFF);
+    wb_autoscroll_restart();
+#else
+    if (full > view_max && animate) {
+        int32_t over = full - view_max;
+        uint32_t dur = (uint32_t)(over * 45);
+        if (dur < 3000) dur = 3000;
+        if (dur > 14000) dur = 14000;
+        lv_anim_delete(msg_box, NULL);
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, msg_box);
+        lv_anim_set_values(&a, 0, over);
+        lv_anim_set_duration(&a, dur);
+        lv_anim_set_delay(&a, 1500);
+        lv_anim_set_playback_duration(&a, dur);
+        lv_anim_set_playback_delay(&a, 1500);
+        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_set_exec_cb(&a, notify_scroll_exec);
+        lv_anim_start(&a);
+    }
+#endif
+}
+static void notify_layout_parts(lv_obj_t *msg_box, lv_obj_t *msg, bool animate)
+{
+#if CONFIG_MUSE_BAMBU175
+    notify_layout_parts_max(msg_box, msg, animate, wb_card_view_max(&s_wb_card));   /* 1.0.18: fill the card */
+#else
+    notify_layout_parts_max(msg_box, msg, animate, 264);
+#endif
+}
+static void notify_layout(void)
+{
+    notify_layout_parts(s_notify_msg_box, s_notify_msg, true);
+}
+
+#define WB_UNREAD_MAX 5
+static char s_unread_title[WB_UNREAD_MAX][96];
+static char s_unread_msg[WB_UNREAD_MAX][768];
+static bool s_unread_flag[WB_UNREAD_MAX];
+static int s_unread_n;
+static int s_unread_idx;
+static bool s_notify_replay;
+static char s_notify_footer_default[40];
+static lv_obj_t *s_notify_peek1, *s_notify_peek2;
+
+#if CONFIG_MUSE_BAMBU175
+/* WBPUSH v2 (2026-12-31): a card shows either a push (title, message,
+ * 知道了/稍后 chips) or a system choice (question in the message area,
+ * option rows in opt_box). The choice card sits at stack position 0. */
+#define WB_OPT_VIEW_MAX 137   /* three 40 px rows + 2x8 gaps */
+static lv_point_t s_opt_press_pt;
+static bool s_opt_dragged;
+static void on_option_pick(lv_event_t *e);
+static void wb_option_close_after_pick(void);
+
+static void wb_card_set_push(wb_card_parts_t *c, int push_idx, int pos, int total, bool live)
+{
+    if (!c->card) return;
+    c->is_opt = false;
+    if (c->title) {
+        lv_label_set_text(c->title, s_unread_title[push_idx]);
+        lv_obj_remove_flag(c->title, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (c->msg) lv_label_set_text(c->msg, s_unread_msg[push_idx]);
+    if (c->chips) {
+        lv_obj_remove_flag(c->chips, LV_OBJ_FLAG_HIDDEN);
+        if (c->btn_ok) lv_obj_remove_flag(c->btn_ok, LV_OBJ_FLAG_HIDDEN);
+        if (c->btn_later) lv_obj_remove_flag(c->btn_later, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (c->opt_box) lv_obj_add_flag(c->opt_box, LV_OBJ_FLAG_HIDDEN);
+    if (c->footer) {
+        if (total > 1) {
+            lv_obj_remove_flag(c->footer, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text_fmt(c->footer, "%d/%d", pos + 1, total);
+        } else {
+            lv_obj_add_flag(c->footer, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    notify_layout_parts_max(c->msg_box, c->msg, live, wb_card_view_max(c));   /* 1.0.18: fill the card, don't clip */
+}
+
+static void wb_card_set_option(wb_card_parts_t *c, const muse_options_t *q, int pos, int total, bool live)
+{
+    if (!c->card) return;
+    c->is_opt = true;
+    if (c->title) lv_obj_add_flag(c->title, LV_OBJ_FLAG_HIDDEN);
+    if (c->chips) lv_obj_add_flag(c->chips, LV_OBJ_FLAG_HIDDEN);
+    if (c->footer) {
+        if (total > 1) {
+            lv_obj_remove_flag(c->footer, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text_fmt(c->footer, "%d/%d", pos + 1, total);
+        } else {
+            lv_obj_add_flag(c->footer, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (c->msg) {
+        lv_label_set_text(c->msg, q->question[0] ? q->question : muse_lang_message("Choose an option"));
+    }
+    notify_layout_parts_max(c->msg_box, c->msg, live, 48);
+    if (c->opt_box) {
+        lv_obj_clean(c->opt_box);
+        lv_obj_remove_flag(c->opt_box, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_scroll_to_y(c->opt_box, 0, LV_ANIM_OFF);
+        for (int i = 0; i < q->count; ++i) {
+            lv_obj_t *btn = lv_button_create(c->opt_box);
+            lv_obj_remove_style_all(btn);
+            lv_obj_set_size(btn, lv_pct(100), LV_SIZE_CONTENT);
+            lv_obj_set_style_min_height(btn, 40, 0);
+            lv_obj_set_style_pad_ver(btn, 8, 0);
+            lv_obj_set_style_pad_hor(btn, 14, 0);
+            lv_obj_set_style_radius(btn, 20, 0);
+            lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_color(btn, lv_color_hex(0x251f38), 0);
+            lv_obj_set_style_border_color(btn, lv_color_hex(0x6d5da8), 0);
+            lv_obj_set_style_border_opa(btn, LV_OPA_70, 0);
+            lv_obj_set_style_border_width(btn, 1, 0);
+            lv_obj_t *lbl = lv_label_create(btn);
+            lv_label_set_text(lbl, q->labels[i]);
+            lv_obj_set_width(lbl, lv_pct(100));
+            lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_text_font(lbl, caption_font(), 0);
+            lv_obj_set_style_text_color(lbl, lv_color_hex(0xf2efff), 0);
+            lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_WRAP);
+            lv_obj_center(lbl);
+            lv_obj_remove_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
+            if (live) {
+                lv_obj_add_event_cb(btn, on_option_pick, LV_EVENT_ALL, (void *)(intptr_t)i);
+            } else {
+                lv_obj_remove_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+            }
+        }
+        /* Cap the list at three rows: scroll only when it overflows. */
+        lv_obj_update_layout(c->opt_box);
+        uint32_t n = lv_obj_get_child_count(c->opt_box);
+        int content = 0;
+        for (uint32_t i = 0; i < n; ++i) content += lv_obj_get_height(lv_obj_get_child(c->opt_box, (int32_t)i));
+        if (n > 1) content += 8 * (int)(n - 1);
+        int h = content < 40 ? 40 : content;
+        if (h > WB_OPT_VIEW_MAX) {
+            h = WB_OPT_VIEW_MAX;
+            lv_obj_add_flag(c->opt_box, LV_OBJ_FLAG_SCROLLABLE);
+        } else {
+            lv_obj_remove_flag(c->opt_box, LV_OBJ_FLAG_SCROLLABLE);
+        }
+        lv_obj_set_height(c->opt_box, h);
+    }
+}
+#endif
+
+/* WB: notification card stack (up to 5). Every push is a card; the stack is
+ * drawn as overlapping cards (peeks behind the front one). 知道了 removes the
+ * front card (ack); 稍后 marks it unread and moves to the next card; timeout
+ * marks all remaining unread. The home chip counts unread cards and reopens
+ * the stack at the first unread card. */
+static void wb_unread_reopen(void);
+static void wb_unread_clear(void);
+
+#if CONFIG_MUSE_BAMBU175
+static uint32_t s_opt_dismissed_gen;   /* locally swiped away; hidden until a new question */
+/* A pending system choice is stack position 0, so wb_card_total() and the
+ * position/push-index converters include it while it is shown. */
+EXT_RAM_BSS_ATTR static muse_options_t s_wb_opt_q;  /* PSRAM: never put this struct on the UI task stack */
+static bool wb_opt_visible(void)
+{
+    if (!muse_options_snapshot(&s_wb_opt_q)) return false;
+    if (s_wb_opt_q.status != MUSE_OPTIONS_READY) return false;
+    if (s_wb_opt_q.generation == s_opt_dismissed_gen) return false;
+    return true;
+}
+static int wb_card_total(void)
+{
+    return s_unread_n + (wb_opt_visible() ? 1 : 0);
+}
+static int wb_push_pos(int push_idx)
+{
+    return push_idx + (wb_opt_visible() ? 1 : 0);
+}
+static int wb_pos_push(int pos)
+{
+    return pos - (wb_opt_visible() ? 1 : 0);
+}
+#endif
+/* Compile-safe position/push-index converters for the shared (all-board) code. */
+static int wb_pos_to_push(int pos)
+{
+#if CONFIG_MUSE_BAMBU175
+    return wb_pos_push(pos);
+#else
+    return pos;
+#endif
+}
+static int wb_push_to_pos(int push_idx)
+{
+#if CONFIG_MUSE_BAMBU175
+    return wb_push_pos(push_idx);
+#else
+    return push_idx;
+#endif
+}
+
+static int wb_unread_count(void)
+{
+    int k = 0;
+    for (int i = 0; i < s_unread_n; i++) {
+        if (s_unread_flag[i]) k++;
+    }
+    return k;
+}
+
+static void wb_unread_chip2(void)
+{
+#if CONFIG_MUSE_BAMBU175
+    int n = 0;
+    if (!s_notify_active) {
+        n = wb_unread_count() + (wb_opt_visible() ? 1 : 0);
+    }
+    muse_options_ui_set_unread(n, wb_unread_reopen, wb_unread_clear);
+#else
+    muse_options_ui_set_unread(s_notify_active ? 0 : wb_unread_count(), wb_unread_reopen, wb_unread_clear);
+#endif
+}
+
+static void wb_peeks_hide(void)
+{
+    if (s_notify_peek1) lv_obj_add_flag(s_notify_peek1, LV_OBJ_FLAG_HIDDEN);
+    if (s_notify_peek2) lv_obj_add_flag(s_notify_peek2, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void wb_unread_show(int idx)
+{
+#if CONFIG_MUSE_BAMBU175
+    int total = wb_card_total();
+    if (total <= 0) return;
+    if (idx < 0) idx = total - 1;
+    if (idx >= total) idx = 0;
+    s_unread_idx = idx;
+    s_notify_replay = true;
+    if (idx == 0 && wb_opt_visible()) {
+        wb_card_set_option(&s_wb_card, &s_wb_opt_q, idx, total, true);
+        s_notify_expire_us = 0;   /* an unanswered choice never times out */
+    } else {
+        int pi = wb_pos_push(idx);
+        if (pi < 0) pi = 0;
+        if (pi >= s_unread_n) pi = s_unread_n - 1;
+        if (pi >= 0) wb_card_set_push(&s_wb_card, pi, idx, total, true);
+        if (s_notify_active && s_notify_expire_us == 0) {
+            int dur = muse_settings_notify_s();
+            if (dur > 0) s_notify_expire_us = esp_timer_get_time() + (int64_t)dur * 1000000LL;
+        }
+    }
+#if CONFIG_MUSE_BOARD_SDGOODS_BADGE
+    if (s_notify_scroll) lv_obj_scroll_to_y(s_notify_scroll, 0, LV_ANIM_OFF);
+#endif
+    if (s_notify_card) {
+        lv_obj_update_layout(s_notify_card);
+        int cw = lv_obj_get_width(s_notify_card), chh = lv_obj_get_height(s_notify_card);
+        int behind = total - 1;
+        if (behind > 2) behind = 2;
+        for (int k = 0; k < 2; k++) {
+            lv_obj_t *pk = k == 0 ? s_notify_peek1 : s_notify_peek2;
+            if (!pk) continue;
+            if (k < behind) {
+                lv_obj_set_size(pk, cw - 22 * (k + 1), chh);
+                lv_obj_align_to(pk, s_notify_card, LV_ALIGN_TOP_MID, 0, -9 * (k + 1));
+                lv_obj_remove_flag(pk, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(pk, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+#else
+    if (s_unread_n <= 0) return;
+    if (idx < 0) idx = s_unread_n - 1;
+    if (idx >= s_unread_n) idx = 0;
+    s_unread_idx = idx;
+    s_notify_replay = true;
+    if (s_notify_title) lv_label_set_text(s_notify_title, s_unread_title[idx]);
+    if (s_notify_msg) lv_label_set_text(s_notify_msg, s_unread_msg[idx]);
+#if CONFIG_MUSE_BOARD_SDGOODS_BADGE
+    if (s_notify_scroll) lv_obj_scroll_to_y(s_notify_scroll, 0, LV_ANIM_OFF);
+#endif
+    if (s_notify_footer) {
+        if (s_unread_n > 1) {
+            lv_obj_remove_flag(s_notify_footer, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text_fmt(s_notify_footer, "%d/%d", idx + 1, s_unread_n);
+        } else {
+            lv_obj_add_flag(s_notify_footer, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+#if !CONFIG_MUSE_BOARD_SDGOODS_BADGE
+    notify_layout();
+#endif
+    if (s_notify_card) {
+        lv_obj_update_layout(s_notify_card);
+        int cw = lv_obj_get_width(s_notify_card), chh = lv_obj_get_height(s_notify_card);
+        int behind = s_unread_n - 1;
+        if (behind > 2) behind = 2;
+        for (int k = 0; k < 2; k++) {
+            lv_obj_t *pk = k == 0 ? s_notify_peek1 : s_notify_peek2;
+            if (!pk) continue;
+            if (k < behind) {
+                lv_obj_set_size(pk, cw - 22 * (k + 1), chh);
+                lv_obj_align_to(pk, s_notify_card, LV_ALIGN_TOP_MID, 0, -9 * (k + 1));
+                lv_obj_remove_flag(pk, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(pk, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+#endif
+}
+
+static void wb_card_add(const char *title, const char *msg, bool unread)
+{
+    if (!title) title = "";
+    if (!msg || !msg[0]) return;
+    for (int i = 0; i < s_unread_n; i++) {
+        if (!strcmp(s_unread_title[i], title) && !strcmp(s_unread_msg[i], msg)) {
+            s_unread_flag[i] = s_unread_flag[i] || unread;
+            return;
+        }
+    }
+    if (s_unread_n == WB_UNREAD_MAX) {
+        for (int j = 0; j < WB_UNREAD_MAX - 1; j++) {
+            strlcpy(s_unread_title[j], s_unread_title[j + 1], sizeof(s_unread_title[0]));
+            strlcpy(s_unread_msg[j], s_unread_msg[j + 1], sizeof(s_unread_msg[0]));
+            s_unread_flag[j] = s_unread_flag[j + 1];
+        }
+        s_unread_n--;
+    }
+    strlcpy(s_unread_title[s_unread_n], title, sizeof(s_unread_title[0]));
+    strlcpy(s_unread_msg[s_unread_n], msg, sizeof(s_unread_msg[0]));
+    s_unread_flag[s_unread_n] = unread;
+    s_unread_n++;
+    wb_unread_chip2();
+}
+
+static void wb_unread_push(const char *title, const char *msg)
+{
+    wb_card_add(title, msg, true);
+}
+
+static void wb_card_remove(int idx)
+{
+    if (idx < 0) idx = 0;
+    if (idx >= s_unread_n) idx = s_unread_n - 1;
+    for (int j = idx; j < s_unread_n - 1; j++) {
+        strlcpy(s_unread_title[j], s_unread_title[j + 1], sizeof(s_unread_title[0]));
+        strlcpy(s_unread_msg[j], s_unread_msg[j + 1], sizeof(s_unread_msg[0]));
+        s_unread_flag[j] = s_unread_flag[j + 1];
+    }
+    if (s_unread_n > 0) s_unread_n--;
+}
+
+static void wb_unread_reopen(void)
+{
+#if CONFIG_MUSE_BAMBU175
+    int total = wb_card_total();
+    if (!s_notify_card || total <= 0) return;
+    int pos = -1;
+    if (wb_opt_visible()) {
+        pos = 0;   /* a pending system choice opens first */
+    } else {
+        for (int i = 0; i < s_unread_n; i++) {
+            if (s_unread_flag[i]) { pos = wb_push_pos(i); break; }
+        }
+    }
+    if (pos < 0) pos = 0;
+    if (pos >= total) pos = 0;
+    if (s_image_mutex) xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+    s_notify_active = true;
+    s_notify_pending_show = false;
+    s_notify_pending_hide = false;
+    int dur = muse_settings_notify_s();
+    s_notify_expire_us = dur > 0 ? esp_timer_get_time() + (int64_t)dur * 1000000LL : 0;
+    if (s_notify_card) {
+        lv_obj_remove_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);   /* show first: hidden cards skip layout */
+        lv_obj_move_foreground(s_notify_card);
+    }
+    wb_unread_show(pos);
+    wb_unread_chip2();
+    if (s_caption_lbl) lv_obj_add_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
+    if (s_reply_lbl) lv_obj_add_flag(s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
+    muse_state_set_asleep(false);
+    muse_state_poke();
+    alert_start_until(s_notify_expire_us ? s_notify_expire_us : INT64_MAX);
+    if (s_image_mutex) xSemaphoreGive(s_image_mutex);
+#else
+    int idx = -1;
+    for (int i = 0; i < s_unread_n; i++) {
+        if (s_unread_flag[i]) { idx = i; break; }
+    }
+    if (idx < 0) idx = 0;
+    if (s_unread_n <= 0 || idx >= s_unread_n) return;
+    if (s_image_mutex) xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+    s_notify_active = true;
+    s_notify_pending_show = false;
+    s_notify_pending_hide = false;
+    int dur = muse_settings_notify_s();
+    s_notify_expire_us = dur > 0 ? esp_timer_get_time() + (int64_t)dur * 1000000LL : 0;
+    wb_unread_show(idx);
+    if (s_notify_card) {
+        lv_obj_remove_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_notify_card);
+    }
+    wb_unread_chip2();
+    if (s_caption_lbl) lv_obj_add_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
+    if (s_reply_lbl) lv_obj_add_flag(s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
+    muse_state_set_asleep(false);
+    muse_state_poke();
+    if (s_image_mutex) xSemaphoreGive(s_image_mutex);
+#endif
+}
+
+static void wb_unread_clear(void)
+{
+#if CONFIG_MUSE_BAMBU175
+    /* Swiping the unread pill away clears pushes AND hides a pending system
+     * choice locally (no answer is sent; the question stays pending, and a
+     * newer question from the system will show again). */
+    bool had_opt = muse_options_snapshot(&s_wb_opt_q) && s_wb_opt_q.status == MUSE_OPTIONS_READY &&
+                   s_wb_opt_q.generation != s_opt_dismissed_gen;
+    if (had_opt) s_opt_dismissed_gen = s_wb_opt_q.generation;
+    bool had_push = s_unread_n > 0;
+    if (had_push) {
+        s_unread_n = 0;
+        s_unread_idx = 0;
+        s_notify_replay = false;
+        wb_peeks_hide();
+    }
+    if (had_push || had_opt) wb_unread_chip2();
+#else
+    if (s_unread_n) {
+        s_unread_n = 0;
+        s_unread_idx = 0;
+        s_notify_replay = false;
+        wb_peeks_hide();
+        wb_unread_chip2();
+    }
+#endif
+}
+
+#if CONFIG_MUSE_BAMBU175
+/* WBPUSH (2026-12-31): push-card stack swipe rebuilt.
+ * - The front card follows the finger; the rear stack follows with
+ *   parallax and rises out from behind as the drag grows.
+ * - With 2+ cards a real preview card (s_wb_back) already carries the
+ *   target card's text. Past 70 px the front card slides off (192 ms)
+ *   while the preview rises into the centre; the front instance is then
+ *   handed the same text at the same spot and the preview is dropped:
+ *   identical pixels, no blank frame, no fly-in from off-screen.
+ * - Short drags ease back; a lone card gives a 30 px rubber band.
+ * - One bounded 16 ms timer (no LVGL anim chain in the touch callback);
+ *   every interrupt (new touch, timeout, click, new push) settles
+ *   through wb_card_anim_cancel() so the card can never stay mid-way. */
+#define WB_SWIPE_TRAVEL    420
+#define WB_SWIPE_SLOP      10
+#define WB_SWIPE_SINGLE    30
+#define WB_SWIPE_THRESHOLD 70
+#define WB_SWIPE_TICK_MS   16
+
+typedef enum {
+    WB_SWIPE_IDLE = 0,
+    WB_SWIPE_DRAG,
+    WB_SWIPE_OUT,
+    WB_SWIPE_BACK
+} wb_swipe_state_t;
+
+static wb_swipe_state_t s_wb_state;
+static lv_point_t s_wb_press_pt;
+static int s_wb_dx;
+static int s_wb_dir;        /* -1: finger left (next card), +1: right (previous) */
+static int s_wb_target;
+static bool s_wb_moved;
+static bool s_wb_back_ready;
+static lv_timer_t *s_wb_timer;
+static int s_wb_from, s_wb_to, s_wb_step, s_wb_steps;
+
+/* WB (1.0.18): long bodies read themselves — slow ping-pong inside the
+ * message viewport while the front card sits still; pauses at both ends,
+ * while the card is touched/dragged (WB_SWIPE_DRAG) or a swipe runs, and
+ * on the system-choice card. */
+static void wb_autoscroll_tick(lv_timer_t *t)
+{
+    (void)t;
+    if (!s_notify_active || !s_notify_card ||
+        lv_obj_has_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN)) return;
+    if (s_wb_state != WB_SWIPE_IDLE || s_wb_card.is_opt) return;
+    lv_obj_t *sc = s_wb_card.msg_box;
+    if (!sc) return;
+    if (lv_obj_get_scroll_top(sc) <= 0 && lv_obj_get_scroll_bottom(sc) <= 0) return;
+    if (s_as_wait > 0) { s_as_wait--; return; }
+    if (s_as_dir > 0) {
+        /* Reading down: content moves UP, i.e. scroll by a negative dy
+         * (lv_obj_scroll_by_raw does scroll.y += dy and moves children by dy). */
+        if (lv_obj_get_scroll_bottom(sc) <= 0) { s_as_dir = -1; s_as_wait = WB_AS_WAIT_TICKS; return; }
+        s_as_programmatic = true;
+        lv_obj_scroll_by_bounded(sc, 0, -1, LV_ANIM_OFF);
+        s_as_programmatic = false;
+    } else {
+        if (lv_obj_get_scroll_top(sc) <= 0) { s_as_dir = 1; s_as_wait = WB_AS_WAIT_TICKS; return; }
+        s_as_programmatic = true;
+        lv_obj_scroll_by_bounded(sc, 0, 1, LV_ANIM_OFF);
+        s_as_programmatic = false;
+    }
+}
+
+static int wb_swipe_abs(int v) { return v < 0 ? -v : v; }
+static int wb_swipe_clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static int wb_swipe_pct(int dx)
+{
+    int mag = wb_swipe_abs(dx);
+    if (mag > 140) mag = 140;
+    return mag * 100 / 140;
+}
+static int wb_swipe_ease_out(int k, int n)
+{
+    int32_t rest = n - k;
+    return (int32_t)((int64_t)(n * n * n - rest * rest * rest) * 1000 / (n * n * n));
+}
+static void wb_swipe_stop_timer(void)
+{
+    if (s_wb_timer) { lv_timer_delete(s_wb_timer); s_wb_timer = NULL; }
+}
+static void wb_swipe_reset_styles(void)
+{
+    if (s_notify_card) lv_obj_set_style_translate_x(s_notify_card, 0, 0);
+    if (s_notify_peek1) lv_obj_set_style_translate_x(s_notify_peek1, 0, 0);
+    if (s_notify_peek2) {
+        lv_obj_set_style_translate_x(s_notify_peek2, 0, 0);
+        lv_obj_set_style_translate_y(s_notify_peek2, 0, 0);
+    }
+    if (s_wb_back.card) {
+        lv_obj_set_style_translate_x(s_wb_back.card, 0, 0);
+        lv_obj_set_style_translate_y(s_wb_back.card, 0, 0);
+    }
+}
+static void wb_back_hide(void)
+{
+    if (s_wb_back.card) lv_obj_add_flag(s_wb_back.card, LV_OBJ_FLAG_HIDDEN);
+    s_wb_back_ready = false;
+}
+/* Interrupt path: drop any running ease and land on a known-good card. */
+static void wb_card_anim_cancel(void)
+{
+    bool was = s_wb_state != WB_SWIPE_IDLE;
+    wb_swipe_stop_timer();
+    s_wb_state = WB_SWIPE_IDLE;
+    s_wb_dx = 0; s_wb_dir = 0; s_wb_target = -1; s_wb_moved = false;
+    wb_back_hide();
+    wb_swipe_reset_styles();
+    if (was && s_notify_card && wb_card_total() > 0) wb_unread_show(s_unread_idx);
+}
+static void wb_swipe_apply(int dx)
+{
+    int pct = wb_swipe_pct(dx);
+    if (s_notify_card) lv_obj_set_style_translate_x(s_notify_card, dx, 0);
+    if (s_notify_peek1) lv_obj_set_style_translate_x(s_notify_peek1, dx * 35 / 100, 0);
+    if (s_notify_peek2) {
+        lv_obj_set_style_translate_x(s_notify_peek2, dx * 20 / 100, 0);
+        lv_obj_set_style_translate_y(s_notify_peek2, 9 * pct / 100, 0);
+    }
+    if (s_wb_back.card && s_wb_back_ready) {
+        lv_obj_set_style_translate_x(s_wb_back.card, dx * 55 / 100, 0);
+        lv_obj_set_style_translate_y(s_wb_back.card, -9 + 9 * pct / 100, 0);
+    }
+}
+/* Fill the preview card with the target card (push text or system choice)
+ * and pin its layout the same way wb_unread_show() pins the front one. */
+static void wb_back_prepare(int target)
+{
+    int total = wb_card_total();
+    if (!s_wb_back.card || target < 0 || target >= total) return;
+    if (target == 0 && wb_opt_visible()) {
+        wb_card_set_option(&s_wb_back, &s_wb_opt_q, target, total, false);
+    } else {
+        int pi = wb_pos_push(target);
+        if (pi < 0 || pi >= s_unread_n) return;
+        wb_card_set_push(&s_wb_back, pi, target, total, false);
+    }
+    if (s_wb_back.time && s_notify_time)
+        lv_label_set_text(s_wb_back.time, lv_label_get_text(s_notify_time));
+    lv_obj_update_layout(s_wb_back.card);
+    s_wb_back_ready = true;
+}
+static void wb_swipe_tick(lv_timer_t *t)
+{
+    (void)t;
+    if (s_wb_state != WB_SWIPE_OUT && s_wb_state != WB_SWIPE_BACK) {
+        wb_card_anim_cancel();
+        return;
+    }
+    s_wb_step++;
+    int k = s_wb_step, n = s_wb_steps;
+    int eased = wb_swipe_ease_out(k, n);
+    if (eased > 1000) eased = 1000;
+    int from = s_wb_from;
+    int dx = from + (int)((int64_t)(s_wb_to - from) * eased / 1000);
+    if (k >= n) dx = s_wb_to;
+    if (s_wb_state == WB_SWIPE_OUT) {
+        /* Front leaves; the preview rises from its stack offset to centre. */
+        int start_pct = wb_swipe_pct(from);
+        int cur_pct = start_pct + (100 - start_pct) * eased / 1000;
+        int remain = 1000 - eased;
+        if (s_notify_card) lv_obj_set_style_translate_x(s_notify_card, dx, 0);
+        if (s_wb_back.card && s_wb_back_ready) {
+            lv_obj_set_style_translate_x(s_wb_back.card, from * 55 / 100 * remain / 1000, 0);
+            lv_obj_set_style_translate_y(s_wb_back.card, -9 + 9 * cur_pct / 100, 0);
+        }
+        if (s_notify_peek1) lv_obj_set_style_translate_x(s_notify_peek1, from * 35 / 100 * remain / 1000, 0);
+        if (s_notify_peek2) {
+            lv_obj_set_style_translate_x(s_notify_peek2, from * 20 / 100 * remain / 1000, 0);
+            lv_obj_set_style_translate_y(s_notify_peek2, 9 * cur_pct / 100, 0);
+        }
+        if (k < n) return;
+        wb_swipe_stop_timer();
+        s_wb_state = WB_SWIPE_IDLE;
+        s_wb_dx = 0;
+        int target = s_wb_target;
+        int total = wb_card_total();
+        wb_swipe_reset_styles();
+        if (target < 0) {
+            /* Lone system-choice card swiped off: collapse the stack; the
+             * question stays pending and the unread pill comes back. */
+            wb_back_hide();
+            s_wb_target = -1;
+            s_wb_dir = 0;
+            s_notify_active = false;
+            s_notify_expire_us = 0;
+            s_notify_pending_show = false;
+            s_notify_pending_hide = false;
+            s_notify_replay = false;
+            if (s_notify_card) lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+            wb_peeks_hide();
+            atomic_store(&s_alert_on, false);
+            wb_unread_chip2();
+            notify_gone_redraw();
+            return;
+        }
+        if (target >= total) target = s_unread_idx;
+        if (target >= total) target = 0;
+        /* The preview already shows `target` at centre; the front card
+         * takes the same content at the same spot, then the preview is
+         * dropped. One frame, identical pixels. */
+        wb_unread_show(target);
+        wb_back_hide();
+        s_wb_target = -1;
+        s_wb_dir = 0;
+        wb_unread_chip2();
+        ESP_LOGI(TAG, "push swipe: %d/%d", s_unread_idx + 1, wb_card_total());
+        return;
+    }
+    /* WB_SWIPE_BACK: ease home. */
+    int pct = wb_swipe_pct(dx);
+    if (s_notify_card) lv_obj_set_style_translate_x(s_notify_card, dx, 0);
+    if (s_wb_back.card && s_wb_back_ready) {
+        lv_obj_set_style_translate_x(s_wb_back.card, dx * 55 / 100, 0);
+        lv_obj_set_style_translate_y(s_wb_back.card, -9 + 9 * pct / 100, 0);
+    }
+    if (s_notify_peek2) {
+        lv_obj_set_style_translate_x(s_notify_peek2, dx * 20 / 100, 0);
+        lv_obj_set_style_translate_y(s_notify_peek2, 9 * pct / 100, 0);
+    }
+    if (k < n) return;
+    wb_swipe_stop_timer();
+    s_wb_state = WB_SWIPE_IDLE;
+    s_wb_dx = 0; s_wb_target = -1; s_wb_dir = 0;
+    wb_back_hide();
+    wb_swipe_reset_styles();
+    if (wb_card_total() > 0) wb_unread_show(s_unread_idx);
+}
+static void wb_swipe_start(wb_swipe_state_t st, int from, int to, int steps)
+{
+    wb_swipe_stop_timer();
+    s_wb_state = st;
+    s_wb_from = from; s_wb_to = to;
+    s_wb_step = 0; s_wb_steps = steps;
+    s_wb_timer = lv_timer_create(wb_swipe_tick, WB_SWIPE_TICK_MS, NULL);
+}
+static void on_notify_pressed(lv_event_t *e)
+{
+    lv_indev_t *in = lv_event_get_indev(e);
+    if (s_wb_state != WB_SWIPE_IDLE) wb_card_anim_cancel();   /* settle first */
+    s_wb_state = WB_SWIPE_DRAG;
+    s_wb_dx = 0; s_wb_dir = 0; s_wb_target = -1; s_wb_moved = false;
+    if (in) lv_indev_get_point(in, &s_wb_press_pt);
+}
+static void on_notify_pressing(lv_event_t *e)
+{
+    if (s_wb_state != WB_SWIPE_DRAG) return;
+    int total = wb_card_total();
+    if (total <= 0) return;
+    lv_indev_t *in = lv_event_get_indev(e);
+    if (!in) return;
+    lv_point_t p;
+    lv_indev_get_point(in, &p);
+    int dx = p.x - s_wb_press_pt.x, dy = p.y - s_wb_press_pt.y;
+    int adx = wb_swipe_abs(dx), ady = wb_swipe_abs(dy);
+    if (!s_wb_moved) {
+        if (adx < WB_SWIPE_SLOP || adx <= ady) return;   /* wait for a clear horizontal intent */
+        s_wb_moved = true;
+        s_wb_dir = dx < 0 ? -1 : 1;
+        if (total > 1) {
+            s_wb_target = (s_unread_idx + (s_wb_dir < 0 ? 1 : total - 1)) % total;
+            /* Show before laying out: LVGL skips hidden widgets. */
+            if (s_wb_back.card) lv_obj_remove_flag(s_wb_back.card, LV_OBJ_FLAG_HIDDEN);
+            wb_back_prepare(s_wb_target);
+            if (s_notify_peek1) lv_obj_add_flag(s_notify_peek1, LV_OBJ_FLAG_HIDDEN);
+        }
+    } else if (total > 1) {
+        int dir = dx < 0 ? -1 : 1;
+        if (dir != s_wb_dir) {        /* reversed mid-drag: retarget the preview */
+            s_wb_dir = dir;
+            s_wb_target = (s_unread_idx + (dir < 0 ? 1 : total - 1)) % total;
+            wb_back_prepare(s_wb_target);
+        }
+    }
+    if (total > 1 || wb_opt_visible()) {
+        /* Multi-card swipe, or the lone option card sliding off to collapse. */
+        dx = wb_swipe_clamp(dx, -WB_SWIPE_TRAVEL, WB_SWIPE_TRAVEL);
+    } else {
+        dx = wb_swipe_clamp(dx, -WB_SWIPE_SINGLE, WB_SWIPE_SINGLE);
+    }
+    s_wb_dx = dx;
+    wb_swipe_apply(dx);
+}
+static void on_notify_released(lv_event_t *e)
+{
+    (void)e;
+    if (s_wb_state != WB_SWIPE_DRAG) return;
+    if (!s_wb_moved) {           /* plain tap: nothing to animate */
+        s_wb_state = WB_SWIPE_IDLE;
+        s_wb_dx = 0;
+        return;
+    }
+    int dx = s_wb_dx;
+    int total = wb_card_total();
+    if (total > 1 && s_wb_target >= 0 && wb_swipe_abs(dx) >= WB_SWIPE_THRESHOLD) {
+        wb_swipe_start(WB_SWIPE_OUT, dx, s_wb_dir < 0 ? -WB_SWIPE_TRAVEL : WB_SWIPE_TRAVEL, 12);
+    } else if (total == 1 && s_wb_card.is_opt && wb_swipe_abs(dx) >= WB_SWIPE_THRESHOLD) {
+        s_wb_target = -1;        /* slide the lone choice card off (collapse, keep pending) */
+        wb_swipe_start(WB_SWIPE_OUT, dx, s_wb_dir < 0 ? -WB_SWIPE_TRAVEL : WB_SWIPE_TRAVEL, 12);
+    } else {
+        wb_swipe_start(WB_SWIPE_BACK, dx, 0, 9);
+    }
+}
+
+/* WBPUSH v2: an option row on the live choice card. */
+static void on_option_pick(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING && code != LV_EVENT_CLICKED) return;
+    lv_indev_t *input = lv_event_get_indev(e);
+    if (code == LV_EVENT_PRESSED) {
+        s_opt_dragged = false;
+        if (input) lv_indev_get_point(input, &s_opt_press_pt);
+        return;
+    }
+    if (code == LV_EVENT_PRESSING && input) {
+        lv_point_t pt;
+        lv_indev_get_point(input, &pt);
+        int dx = pt.x - s_opt_press_pt.x, dy = pt.y - s_opt_press_pt.y;
+        if (dx * dx + dy * dy > 100) s_opt_dragged = true;
+        return;
+    }
+    if (code != LV_EVENT_CLICKED || s_opt_dragged) return;
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (!muse_options_snapshot(&s_wb_opt_q) || s_wb_opt_q.status != MUSE_OPTIONS_READY) return;
+    if (idx < 0 || idx >= s_wb_opt_q.count) return;
+    if (muse_options_request(s_wb_opt_q.generation, idx)) wb_option_close_after_pick();
+}
+
+static void wb_option_close_after_pick(void)
+{
+    wb_card_anim_cancel();
+    if (s_image_mutex) xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+    if (s_notify_active) {
+        s_notify_active = false;
+        s_notify_expire_us = 0;
+        s_notify_pending_show = false;
+        s_notify_pending_hide = false;
+        s_notify_replay = false;
+        if (s_notify_card) lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+        wb_peeks_hide();
+        atomic_store(&s_alert_on, false);
+        wb_unread_chip2();
+    }
+    if (s_image_mutex) xSemaphoreGive(s_image_mutex);
+    notify_gone_redraw();
+}
+
+/* WBPUSH v2: keep the card stack in sync with the system question. A new
+ * READY question pops up as the first card when the face can show it (the
+ * old picker's auto-expand); content refreshes keep the card current; a
+ * question answered elsewhere (or gone stale) leaves the stack consistent. */
+static uint32_t s_opt_seen_gen;
+static uint32_t s_opt_revision_seen;
+static bool s_opt_was_vis;
+static void wb_options_tick(bool available)
+{
+    if (!s_notify_card) return;
+    bool have = muse_options_snapshot(&s_wb_opt_q);
+    uint32_t gen = have ? s_wb_opt_q.generation : 0;
+    uint32_t rev = have ? s_wb_opt_q.revision : 0;
+    bool ready = have && s_wb_opt_q.status == MUSE_OPTIONS_READY;
+    bool vis = ready && gen != s_opt_dismissed_gen;
+
+    /* New question: present it once the face is free to show it. */
+    if (vis && gen != s_opt_seen_gen && available) {
+        s_opt_seen_gen = gen;
+        s_opt_revision_seen = rev;
+        if (!s_notify_active) {
+            if (s_image_mutex) xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+            s_notify_active = true;
+            s_notify_pending_show = false;
+            s_notify_pending_hide = false;
+            s_notify_expire_us = 0;
+            if (s_notify_card) {
+                lv_obj_remove_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_move_foreground(s_notify_card);
+            }
+            wb_unread_show(0);
+            wb_unread_chip2();
+            if (s_caption_lbl) lv_obj_add_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
+            if (s_reply_lbl) lv_obj_add_flag(s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
+            muse_state_set_asleep(false);
+            muse_state_poke();
+            alert_start_until(INT64_MAX);
+            if (s_image_mutex) xSemaphoreGive(s_image_mutex);
+        }
+    }
+    /* Same question, new revision (question text, selection state...). */
+    if (vis && gen == s_opt_seen_gen && rev != s_opt_revision_seen) {
+        s_opt_revision_seen = rev;
+        if (s_notify_active && s_wb_card.is_opt && s_wb_state == WB_SWIPE_IDLE) {
+            wb_unread_show(s_unread_idx);
+        }
+    }
+    /* The option card appeared or vanished while the stack is on screen. */
+    if (vis != s_opt_was_vis) {
+        bool before = s_opt_was_vis;
+        s_opt_was_vis = vis;
+        wb_unread_chip2();
+        if (s_notify_active && s_notify_card) {
+            int keep_push = -1;
+            bool front_opt = s_wb_card.is_opt;
+            int old_pos = s_unread_idx;
+            /* settle any running swipe against the old content mapping */
+            wb_swipe_stop_timer();
+            s_wb_state = WB_SWIPE_IDLE;
+            s_wb_dx = 0; s_wb_dir = 0; s_wb_target = -1; s_wb_moved = false;
+            wb_back_hide();
+            wb_swipe_reset_styles();
+            if (!front_opt) keep_push = before ? old_pos - 1 : old_pos;
+            if (keep_push >= 0 && keep_push < s_unread_n) {
+                wb_unread_show(wb_push_pos(keep_push));
+            } else if (wb_card_total() > 0) {
+                wb_unread_show(0);
+            } else {
+                s_notify_active = false;
+                s_notify_expire_us = 0;
+                s_notify_pending_show = false;
+                s_notify_pending_hide = false;
+                s_notify_replay = false;
+                lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+                wb_peeks_hide();
+                atomic_store(&s_alert_on, false);
+                wb_unread_chip2();
+                notify_gone_redraw();
+            }
+        }
+    }
+}
+#else
+/* Non-BAMBU boards keep the wb10 single-card swipe. */
+static lv_point_t s_notify_press_pt;
+static bool s_notify_dragged;
+static int s_notify_dx;
+static lv_timer_t *s_notify_anim_timer;
+static int s_notify_anim_from, s_notify_anim_to, s_notify_anim_step, s_notify_anim_steps;
+static int s_notify_anim_target;
+static int s_notify_anim_dir;
+
+static void wb_card_translate(int dx)
+{
+    if (s_notify_card) lv_obj_set_style_translate_x(s_notify_card, dx, 0);
+    if (s_notify_peek1) lv_obj_set_style_translate_x(s_notify_peek1, dx / 3, 0);
+    if (s_notify_peek2) lv_obj_set_style_translate_x(s_notify_peek2, dx / 5, 0);
+}
+static void wb_card_anim_cancel(void)
+{
+    if (s_notify_anim_timer) { lv_timer_delete(s_notify_anim_timer); s_notify_anim_timer = NULL; }
+    s_notify_anim_target = -1;
+    s_notify_dx = 0;
+    wb_card_translate(0);
+}
+static void wb_card_anim_tick(lv_timer_t *t)
+{
+    (void)t;
+    s_notify_anim_step++;
+    int n = s_notify_anim_steps;
+    int32_t k = s_notify_anim_step;
+    int32_t eased = (int32_t)((int64_t)(n * n * n - (n - k) * (n - k) * (n - k)) * 1000 / (n * n * n));
+    int dx = s_notify_anim_from + (int)((int64_t)(s_notify_anim_to - s_notify_anim_from) * eased / 1000);
+    wb_card_translate(dx);
+    if (s_notify_anim_step < n) return;
+    if (s_notify_anim_target >= 0) {
+        int target = s_notify_anim_target;
+        s_notify_anim_target = -2;
+        wb_unread_show(target);
+        s_notify_anim_from = -s_notify_anim_dir * 466;
+        s_notify_anim_to = 0;
+        s_notify_anim_step = 0;
+        wb_card_translate(s_notify_anim_from);
+        return;
+    }
+    lv_timer_delete(s_notify_anim_timer);
+    s_notify_anim_timer = NULL;
+    s_notify_dx = 0;
+    wb_card_translate(0);
+    ESP_LOGI(TAG, "wb10 card swipe done idx=%d/%d", s_unread_idx + 1, s_unread_n);
+}
+static void wb_card_anim_start(int from, int to, int target, int dir)
+{
+    if (s_notify_anim_timer) { lv_timer_delete(s_notify_anim_timer); s_notify_anim_timer = NULL; }
+    s_notify_anim_from = from; s_notify_anim_to = to;
+    s_notify_anim_target = target; s_notify_anim_dir = dir;
+    s_notify_anim_step = 0; s_notify_anim_steps = 8;
+    s_notify_anim_timer = lv_timer_create(wb_card_anim_tick, 16, NULL);
+}
+static void on_notify_pressed(lv_event_t *e)
+{
+    lv_indev_t *in = lv_event_get_indev(e);
+    s_notify_dragged = false;
+    s_notify_dx = 0;
+    wb_card_anim_cancel();
+    if (in) lv_indev_get_point(in, &s_notify_press_pt);
+}
+static void on_notify_pressing(lv_event_t *e)
+{
+    if (s_unread_n <= 1) return;
+    lv_indev_t *in = lv_event_get_indev(e);
+    if (!in) return;
+    lv_point_t p;
+    lv_indev_get_point(in, &p);
+    int dx = p.x - s_notify_press_pt.x, dy = p.y - s_notify_press_pt.y;
+    if ((dx < 0 ? -dx : dx) <= (dy < 0 ? -dy : dy)) return;
+    if (dx > 466) dx = 466;
+    if (dx < -466) dx = -466;
+    s_notify_dx = dx;
+    if (dx > 10 || dx < -10) s_notify_dragged = true;
+    wb_card_translate(dx);
+}
+static void on_notify_released(lv_event_t *e)
+{
+    (void)e;
+    if (s_unread_n <= 1 || !s_notify_dragged) { wb_card_translate(0); s_notify_dx = 0; return; }
+    int dx = s_notify_dx;
+    if (dx <= -70) {
+        wb_card_anim_start(dx, -466, s_unread_idx + 1, -1);
+    } else if (dx >= 70) {
+        wb_card_anim_start(dx, 466, s_unread_idx - 1, 1);
+    } else {
+        wb_card_anim_start(dx, 0, -1, 0);
+    }
+    s_notify_dragged = false;
+}
+#endif
+
+/* 稍后: mark this card unread; move to the next card, or close when none left. */
+static void on_notify_later(lv_event_t *e)
+{
+    (void)e;
+    wb_card_anim_cancel();
+    if (!s_image_mutex) return;
+    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+    if (!s_notify_active) {
+        xSemaphoreGive(s_image_mutex);
+        return;
+    }
+    if (wb_front_is_opt()) {   /* the choice card has no 稍后 chip */
+        xSemaphoreGive(s_image_mutex);
+        return;
+    }
+    if (s_unread_n > 0) {
+        int idx = wb_pos_to_push(s_unread_idx);
+        if (idx < 0) idx = 0;
+        if (idx >= s_unread_n) idx = s_unread_n - 1;
+        s_unread_flag[idx] = true;
+        int next = -1;
+        for (int k = 1; k < s_unread_n; k++) {
+            int j = (idx + k) % s_unread_n;
+            if (!s_unread_flag[j]) { next = j; break; }
+        }
+        if (next >= 0) {
+            int dur = muse_settings_notify_s();
+            s_notify_expire_us = dur > 0 ? esp_timer_get_time() + (int64_t)dur * 1000000LL : 0;
+            wb_unread_show(wb_push_to_pos(next));
+            wb_unread_chip2();
+            xSemaphoreGive(s_image_mutex);
+            return;
+        }
+    }
+    s_notify_active = false;
+    s_notify_expire_us = 0;
+    s_notify_pending_show = false;
+    s_notify_pending_hide = false;
+    s_notify_replay = false;
+    if (s_notify_card) lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+    wb_peeks_hide();
+#if CONFIG_MUSE_BAMBU175
+    atomic_store(&s_alert_on, false);
+#endif
+    wb_unread_chip2();
+    xSemaphoreGive(s_image_mutex);
+    notify_gone_redraw();
+}
+
 static void on_notify_clicked(lv_event_t *e)
 {
     (void)e;
+    wb_card_anim_cancel();
 #if CONFIG_MUSE_BAMBU175
     atomic_store(&s_alert_on, false);   /* confirmed: stop chirping */
 #endif
     if (!s_image_mutex) return;
     xSemaphoreTake(s_image_mutex, portMAX_DELAY);
-    bool was_active = s_notify_active;
+    if (!s_notify_active) {
+        xSemaphoreGive(s_image_mutex);
+        return;
+    }
+    if (wb_front_is_opt()) {   /* the choice card has no 知道了 chip */
+        xSemaphoreGive(s_image_mutex);
+        return;
+    }
+    if (s_unread_n > 0) {
+        int pi = wb_pos_to_push(s_unread_idx);
+        if (pi < 0) pi = 0;
+        if (pi >= s_unread_n) pi = s_unread_n - 1;
+        wb_card_remove(pi);
+    }
+    /* 1.0.27: reverting 1.0.24 — 已读 removes the shown card and jumps to the
+     * next fresh card; only when none is left does the stack close to home. */
+    {
+        int next = -1;
+        for (int i = 0; i < s_unread_n; i++) {
+            if (!s_unread_flag[i]) { next = i; break; }
+        }
+        if (next >= 0) {
+            /* more fresh cards: keep the stack up, show the next one */
+            int dur = muse_settings_notify_s();
+            s_notify_expire_us = dur > 0 ? esp_timer_get_time() + (int64_t)dur * 1000000LL : 0;
+            wb_unread_show(wb_push_to_pos(next));
+            wb_unread_chip2();
+            xSemaphoreGive(s_image_mutex);
+#if CONFIG_MUSE_BAMBU175
+            muse_hatch_push_ack();
+#endif
+            return;
+        }
+    }
     s_notify_active = false;
     s_notify_expire_us = 0;
     s_notify_pending_show = false;
     s_notify_pending_hide = false;
-    if (s_notify_card) {
-        lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
-    }
+    s_notify_replay = false;
+    if (s_notify_card) lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+    wb_peeks_hide();
+    wb_unread_chip2();
     xSemaphoreGive(s_image_mutex);
-    if (!was_active) {
-        return;   /* PRESSED already acked; the CLICKED after it is not a second tap */
-    }
+#if CONFIG_MUSE_BOARD_SDGOODS_BADGE
+    ESP_LOGI(TAG, "0.19 push card hidden: close button after %.1f s",
+             s_notify_shown_us ? (esp_timer_get_time() - s_notify_shown_us) / 1e6 : -1.0);
+#endif
     notify_gone_redraw();
 #if CONFIG_MUSE_BAMBU175
-    /* 1.03: tap = acknowledged, all four layers at once (held row,
-     * push turn, caption, BUSY presence -> Ready). 1.02 cancelled
-     * only a non-own turn, so ning's long-press test path -- his own
-     * turn -- kept caption + spinner for minutes. The session knows
-     * which turn is the push's and leaves a newer dialogue and any
-     * Options/approval question alone. */
     muse_hatch_push_ack();
 #endif
 }
+
+#if CONFIG_MUSE_BAMBU175
+/* WBPUSH: one builder for the interactive front card and the
+ * non-interactive preview card, so geometry, colours and typography
+ * match pixel for pixel during the hand-over. */
+static void wb_notify_card_build(wb_card_parts_t *c, bool interactive)
+{
+    lv_obj_t *card = c->card;
+
+    c->head = lv_obj_create(card);
+    lv_obj_remove_style_all(c->head);
+    lv_obj_set_size(c->head, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(c->head, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(c->head, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(c->head, 10, 0);
+    lv_obj_remove_flag(c->head, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(c->head, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(c->head, LV_OBJ_FLAG_EVENT_BUBBLE);
+    c->avatar = lv_image_create(c->head);
+    lv_image_set_src(c->avatar, &muse_notify_avatar_small);   /* 1.0.19: 60x60, compact header */
+    lv_obj_remove_flag(c->avatar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *namecol = lv_obj_create(c->head);
+    lv_obj_remove_style_all(namecol);
+    lv_obj_set_size(namecol, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(namecol, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(namecol, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_row(namecol, 2, 0);
+    lv_obj_set_flex_grow(namecol, 1);
+    lv_obj_remove_flag(namecol, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(namecol, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(namecol, LV_OBJ_FLAG_EVENT_BUBBLE);
+    c->name = make_label(namecol, &lv_font_montserrat_20, 0xffffff);
+    lv_label_set_text(c->name, "Muse");
+    lv_obj_remove_flag(c->name, LV_OBJ_FLAG_CLICKABLE);
+    c->sub = make_label(namecol, caption_font(), 0x7c7696);
+    lv_label_set_text(c->sub, "\xe7\x8e\xb0\xe5\x9c\xa8");   /* now */
+    lv_obj_remove_flag(c->sub, LV_OBJ_FLAG_CLICKABLE);
+    c->time = make_label(c->head, &lv_font_montserrat_20, 0x7c7696);
+    lv_label_set_text(c->time, "--:--");
+    lv_obj_remove_flag(c->time, LV_OBJ_FLAG_CLICKABLE);
+
+    c->title = make_label(card, caption_font(), 0xffffff);
+    lv_obj_set_width(c->title, lv_pct(100));
+    lv_obj_set_style_text_align(c->title, LV_TEXT_ALIGN_LEFT, 0);
+    lv_label_set_long_mode(c->title, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_remove_flag(c->title, LV_OBJ_FLAG_CLICKABLE);
+    lv_label_set_text(c->title, "Muse \xe9\x80\x9a\xe7\x9f\xa5");
+
+    c->msg_box = lv_obj_create(card);
+    lv_obj_remove_style_all(c->msg_box);
+    lv_obj_set_width(c->msg_box, lv_pct(100));
+    lv_obj_set_style_pad_all(c->msg_box, 0, 0);
+    /* 1.0.18: clickable + vertical-only scroll so a finger drag on the body
+     * scrolls it by hand (the press must land here, not bubble to the card,
+     * or LVGL finds no scrollable target and vertical drags do nothing). */
+    lv_obj_add_flag(c->msg_box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_scroll_dir(c->msg_box, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(c->msg_box, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_add_flag(c->msg_box, LV_OBJ_FLAG_EVENT_BUBBLE);
+    c->msg = make_label(c->msg_box, caption_font(), 0xb4b0c8);
+    lv_obj_set_width(c->msg, lv_pct(100));
+    lv_obj_set_style_text_align(c->msg, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_style_text_line_space(c->msg, 4, 0);
+    lv_label_set_long_mode(c->msg, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_remove_flag(c->msg, LV_OBJ_FLAG_CLICKABLE);
+    lv_label_set_text(c->msg, "");
+
+    /* chips: 已读 + 稍后, symmetric 143x44 pair. 1.0.19 palette: both in the
+     * card's violet family — 已读 soft lavender fill, 稍后 muted violet
+     * surface with a thin lavender rim (same weight, no clashing navy). */
+    c->chips = lv_obj_create(card);
+    lv_obj_remove_style_all(c->chips);
+    lv_obj_set_size(c->chips, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(c->chips, LV_FLEX_FLOW_ROW);
+    /* 1.0.20: card content box is 340 - 2*22 pad - 2*2 border = 292 px, so the
+     * two chips are 140 (+10 gap = 290) and centred: old 143+10+143=296
+     * overflowed the content box and the right edge of 稍后 was clipped. */
+    lv_obj_set_flex_align(c->chips, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(c->chips, 10, 0);
+    lv_obj_remove_flag(c->chips, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(c->chips, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(c->chips, LV_OBJ_FLAG_EVENT_BUBBLE);
+    c->btn_ok = lv_button_create(c->chips);
+    lv_obj_remove_style_all(c->btn_ok);
+    lv_obj_set_size(c->btn_ok, 140, 44);   /* 1.0.20: 140+10+140 = 290 <= content box 292 */
+    lv_obj_set_style_radius(c->btn_ok, 22, 0);
+    lv_obj_set_style_bg_opa(c->btn_ok, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(c->btn_ok, lv_color_hex(0xb8a1ff), 0);
+    lv_obj_t *ok_lbl = make_label(c->btn_ok, caption_font(), 0x1a1230);
+    lv_label_set_text(ok_lbl, "\xe5\xb7\xb2\xe8\xaf\xbb");   /* 1.0.18: 已读 */
+    lv_obj_center(ok_lbl);
+    lv_obj_remove_flag(ok_lbl, LV_OBJ_FLAG_CLICKABLE);
+    c->btn_later = lv_button_create(c->chips);
+    lv_obj_remove_style_all(c->btn_later);
+    lv_obj_set_size(c->btn_later, 140, 44);   /* 1.0.20: symmetric to btn_ok */
+    lv_obj_set_style_radius(c->btn_later, 22, 0);
+    lv_obj_set_style_bg_opa(c->btn_later, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(c->btn_later, lv_color_hex(0x332a52), 0);
+    lv_obj_set_style_border_color(c->btn_later, lv_color_hex(0x5a4b92), 0);
+    lv_obj_set_style_border_opa(c->btn_later, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(c->btn_later, 1, 0);
+    lv_obj_t *later_lbl = make_label(c->btn_later, caption_font(), 0xe2dbff);
+    lv_label_set_text(later_lbl, "\xe7\xa8\x8d\xe5\x90\x8e");   /* later */
+    lv_obj_center(later_lbl);
+    lv_obj_remove_flag(later_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+    /* WBPUSH v2: option rows for a system choice card; hidden on pushes. */
+    c->opt_box = lv_obj_create(card);
+    lv_obj_remove_style_all(c->opt_box);
+    lv_obj_set_width(c->opt_box, lv_pct(100));
+    lv_obj_set_height(c->opt_box, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(c->opt_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(c->opt_box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_row(c->opt_box, 8, 0);
+    lv_obj_set_scroll_dir(c->opt_box, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(c->opt_box, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(c->opt_box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(c->opt_box, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_remove_flag(c->opt_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(c->opt_box, LV_OBJ_FLAG_HIDDEN);
+
+    c->footer = make_label(card, caption_font(), 0x686082);
+    lv_label_set_text(c->footer, "");
+    lv_obj_remove_flag(c->footer, LV_OBJ_FLAG_CLICKABLE);
+
+    if (interactive) {
+        lv_obj_add_event_cb(c->btn_ok, on_notify_clicked, LV_EVENT_PRESSED, NULL);
+        lv_obj_add_event_cb(c->btn_later, on_notify_later, LV_EVENT_PRESSED, NULL);
+    } else {
+        lv_obj_remove_flag(c->btn_ok, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(c->btn_later, LV_OBJ_FLAG_CLICKABLE);
+    }
+}
+
+static lv_obj_t *wb_notify_card_new(wb_card_parts_t *c, bool interactive)
+{
+    memset(c, 0, sizeof(*c));
+    lv_obj_t *card = lv_obj_create(lv_layer_top());
+    c->card = card;
+    lv_obj_remove_style_all(card);
+    lv_obj_set_size(card, 340, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_height(card, WB_CARD_MAX_H, 0);
+    lv_obj_set_style_radius(card, 60, 0);
+    lv_obj_set_style_pad_ver(card, 16, 0);   /* 1.0.19: 18->16, tighter short card */
+    lv_obj_set_style_pad_hor(card, 22, 0);
+    lv_obj_set_style_pad_row(card, 10, 0);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_center(card);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x16141f), 0);
+    /* WBPUSH: visible 2 px lavender hairline (was 1 px at 10 % white)
+     * so the card reads as a message rather than a dark patch. */
+    lv_obj_set_style_border_color(card, lv_color_hex(0x9d8ae6), 0);
+    lv_obj_set_style_border_opa(card, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(card, 2, 0);
+    lv_obj_add_flag(card, LV_OBJ_FLAG_HIDDEN);
+    if (interactive) {
+        lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+        /* WB: no tap-to-close any more (知道了 / 稍后 are the only ways out);
+         * horizontal swipe walks through unread. */
+        lv_obj_add_event_cb(card, on_notify_pressed, LV_EVENT_PRESSED, NULL);
+        lv_obj_add_event_cb(card, on_notify_pressing, LV_EVENT_PRESSING, NULL);
+        lv_obj_add_event_cb(card, on_notify_released, LV_EVENT_RELEASED, NULL);
+        lv_obj_add_event_cb(card, on_notify_released, LV_EVENT_PRESS_LOST, NULL);
+    } else {
+        lv_obj_remove_flag(card, LV_OBJ_FLAG_CLICKABLE);
+    }
+    wb_notify_card_build(c, interactive);
+    return card;
+}
+#endif
 
 static void notify_sync(void)
 {
@@ -3720,6 +6197,7 @@ static void notify_sync(void)
         atomic_store(&s_alert_on, false);
 #endif
         s_notify_pending_hide = false;
+        wb_card_anim_cancel();   /* WBPUSH: never leave a swipe half-way under a hide */
         bool was_active = s_notify_active;
         s_notify_active = false;
         s_notify_expire_us = 0;
@@ -3727,10 +6205,20 @@ static void notify_sync(void)
         if (was_active) notify_gone_redraw();
     }
     if (s_notify_pending_show) {
+        wb_card_anim_cancel();
         s_notify_pending_show = false;
         s_notify_active = true;
-        if (s_notify_title) lv_label_set_text(s_notify_title, s_notify_title_buf);
-        if (s_notify_msg) lv_label_set_text(s_notify_msg, s_notify_msg_buf);
+        if (s_unread_n > 0) wb_unread_show(wb_push_to_pos(s_unread_n - 1));
+        wb_unread_chip2();
+        wb_unread_chip2();
+#if CONFIG_MUSE_BAMBU175
+        if (s_notify_time) {
+            struct tm tm;
+            if (muse_clock_local(&tm)) {
+                lv_label_set_text_fmt(s_notify_time, "%02d:%02d", tm.tm_hour, tm.tm_min);
+            }
+        }
+#endif
         /* v37: raise over the sleep cover / passcode screens (made
          * after this card on the top layer): a push that wakes the
          * screen must not stay buried under the dark cover. */
@@ -3757,13 +6245,18 @@ static void notify_sync(void)
         atomic_store(&s_alert_chirp_until_us, s_notify_expire_us);
     }
 #endif
-    if (s_notify_active && s_notify_expire_us > 0 && esp_timer_get_time() >= s_notify_expire_us) {
+    if (muse_notify_expired(s_notify_active, s_notify_expire_us, esp_timer_get_time())) {
 #if CONFIG_MUSE_BAMBU175
         atomic_store(&s_alert_on, false);
 #endif
+        wb_card_anim_cancel();
         s_notify_active = false;
         s_notify_expire_us = 0;
         lv_obj_add_flag(s_notify_card, LV_OBJ_FLAG_HIDDEN);
+        for (int i = 0; i < s_unread_n; i++) s_unread_flag[i] = true;
+        s_notify_replay = false;
+        wb_peeks_hide();
+        wb_unread_chip2();
         notify_gone_redraw();   /* 1.03: whole frame, no ghost; caption may return */
         expired = true;
     }
@@ -3854,6 +6347,7 @@ static void swipe_tick(lv_timer_t *t)
 #if CONFIG_MUSE_BAMBU175
     drag_tick();   /* v18: page drag follows the finger from here */
     settings_drag_tick();   /* v22: settings drag follows the finger */
+    tickle_tick();   /* 1.30: rub / four taps -> laugh (arbitrates above) */
 #endif
 }
 
@@ -4257,8 +6751,12 @@ static void rotate175_ui_sync(void)
      * fades (floor 35%, smoothstep on the effective separation),
      * never vanishing. Host-simulated at 5-180 deg/s: lag on
      * approach, ~200 deg/s slip-through, settled aside at rest. */
+#if CONFIG_MUSE_PLUSH175
+    float status_by = 17 + (status_h > 0 ? status_h : 32) / 2.0f - s_h / 2.0f;
+#else
     float status_by = (muse_board->rim_controls ? 40 : s_small ? 1 : 26 + s_dy)
                       + (status_h > 0 ? status_h : 20) / 2.0f - s_h / 2.0f;
+#endif
     float state_by = (muse_board->rim_controls ? 64 : s_small ? 22 : 58 + s_dy)
                      + (state_h > 0 ? state_h : 24) / 2.0f - s_h / 2.0f;
     const float icon_ang[3] = {
@@ -4474,20 +6972,71 @@ static void build_overlays(void)
         update_control_hints(MUSE_MODE_BOOT);
     }
 
-#if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_BAMBU175
+#if CONFIG_MUSE_BAMBU175
+    /* WB (ning, V5 "Wear card"): 340-wide rounded card (radius 60) on
+     * #16141F with a 1 px 10 % white hairline; header = plush avatar 48
+     * + "Muse" / "现在" + time; white title; scrollable body in #B4B0C8;
+     * chips 知道了 (accent) / 稍后 (ghost); tap anywhere or a chip still
+     * dismisses (on_notify_clicked is idempotent). */
+    /* WB: card-stack peeks behind the front card */
+    for (int pk_i = 0; pk_i < 2; pk_i++) {
+        lv_obj_t *pk = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(pk);
+        lv_obj_set_style_bg_opa(pk, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(pk, lv_color_hex(pk_i == 0 ? 0x12101a : 0x0e0c15), 0);
+        lv_obj_set_style_border_color(pk, lv_color_hex(0x8c7bd0), 0);
+        lv_obj_set_style_border_opa(pk, pk_i == 0 ? LV_OPA_50 : LV_OPA_30, 0);
+        lv_obj_set_style_border_width(pk, 2, 0);
+        lv_obj_set_style_radius(pk, 54, 0);
+        lv_obj_remove_flag(pk, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(pk, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(pk, LV_OBJ_FLAG_HIDDEN);
+        if (pk_i == 0) s_notify_peek1 = pk; else s_notify_peek2 = pk;
+    }
+    /* WBPUSH: preview card under the front card, then the live front
+     * card; the s_notify_* globals alias the front card's widgets. */
+    wb_notify_card_new(&s_wb_back, false);
+    s_notify_card = wb_notify_card_new(&s_wb_card, true);
+    s_notify_head = s_wb_card.head;
+    s_notify_avatar = s_wb_card.avatar;
+    s_notify_name = s_wb_card.name;
+    s_notify_sub = s_wb_card.sub;
+    s_notify_time = s_wb_card.time;
+    s_notify_title = s_wb_card.title;
+    s_notify_msg_box = s_wb_card.msg_box;
+    s_notify_msg = s_wb_card.msg;
+    s_notify_chips = s_wb_card.chips;
+    s_notify_btn_ok = s_wb_card.btn_ok;
+    s_notify_btn_later = s_wb_card.btn_later;
+    s_notify_footer = s_wb_card.footer;
+    strlcpy(s_notify_footer_default, "", sizeof(s_notify_footer_default));
+    if (!s_as_timer) s_as_timer = lv_timer_create(wb_autoscroll_tick, WB_AS_PERIOD_MS, NULL);   /* 1.0.18 */
+#elif CONFIG_MUSE_BOARD_WXM_WG1200
     /* Notification card overlay (wg1200.notify / display.notify): shows title, wrapped message,
      * and "Tap to dismiss" footer on the top layer. */
     s_notify_card = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(s_notify_card);
+#if CONFIG_MUSE_BAMBU175
+    /* 1.28: circular card fitted to the 466 round panel (444 px,
+     * radius = half). Content band 312 px wide stays inside the
+     * chord at every text line; nothing can overflow the circle. */
+    lv_obj_set_size(s_notify_card, 444, 444);
+    lv_obj_set_style_radius(s_notify_card, 222, 0);
+    lv_obj_set_style_pad_ver(s_notify_card, 54, 0);
+    lv_obj_set_style_pad_hor(s_notify_card, 66, 0);
+    lv_obj_set_style_pad_row(s_notify_card, 12, 0);
+    lv_obj_remove_flag(s_notify_card, LV_OBJ_FLAG_SCROLLABLE);
+#else
     lv_obj_set_size(s_notify_card, s_small ? s_w - 8 : 420, LV_SIZE_CONTENT);
     lv_obj_set_style_max_height(s_notify_card, s_h - 32, 0);
-    lv_obj_center(s_notify_card);
-    lv_obj_set_flex_flow(s_notify_card, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(s_notify_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_ver(s_notify_card, s_small ? 10 : 22, 0);
     lv_obj_set_style_pad_hor(s_notify_card, s_small ? 8 : 22, 0);
     lv_obj_set_style_pad_row(s_notify_card, s_small ? 6 : 14, 0);
     lv_obj_set_style_radius(s_notify_card, s_small ? 10 : 24, 0);
+#endif
+    lv_obj_center(s_notify_card);
+    lv_obj_set_flex_flow(s_notify_card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_notify_card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_bg_opa(s_notify_card, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(s_notify_card, lv_color_hex(0x1a1530), 0);
     lv_obj_set_style_border_color(s_notify_card, lv_color_hex(COLOR_ACCENT), 0);
@@ -4505,6 +7054,7 @@ static void build_overlays(void)
     s_notify_title = make_label(s_notify_card, font_pick(&lv_font_montserrat_20, FONT_COMPACT), COLOR_ACCENT);
 #endif
     lv_obj_set_width(s_notify_title, lv_pct(100));
+    lv_obj_set_style_text_align(s_notify_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_notify_title, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_remove_flag(s_notify_title, LV_OBJ_FLAG_CLICKABLE);
 #if CONFIG_MUSE_BAMBU175
@@ -4514,12 +7064,22 @@ static void build_overlays(void)
 #endif
 
 #if CONFIG_MUSE_BAMBU175
+    /* 1.28: message viewport inside the circle; notify_layout()
+     * caps it at 264 px and auto-scrolls overflow. */
+    s_notify_msg_box = lv_obj_create(s_notify_card);
+    lv_obj_remove_style_all(s_notify_msg_box);
+    lv_obj_set_width(s_notify_msg_box, lv_pct(100));
+    lv_obj_set_style_pad_all(s_notify_msg_box, 0, 0);
+    lv_obj_set_scrollbar_mode(s_notify_msg_box, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(s_notify_msg_box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_notify_msg_box, LV_OBJ_FLAG_EVENT_BUBBLE);
     /* caption_font carries the 16 px CJK fallback; Montserrat has none. */
-    s_notify_msg = make_label(s_notify_card, caption_font(), COLOR_LIT);
+    s_notify_msg = make_label(s_notify_msg_box, caption_font(), COLOR_LIT);
 #else
     s_notify_msg = make_label(s_notify_card, font_pick(&lv_font_montserrat_20, FONT_COMPACT), COLOR_LIT);
 #endif
     lv_obj_set_width(s_notify_msg, lv_pct(100));
+    lv_obj_set_style_text_align(s_notify_msg, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(s_notify_msg, 4, 0);
     lv_label_set_long_mode(s_notify_msg, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_remove_flag(s_notify_msg, LV_OBJ_FLAG_CLICKABLE);
@@ -4537,8 +7097,8 @@ static void build_overlays(void)
 #else
     lv_label_set_text(s_notify_footer, "Tap to dismiss");
 #endif
-#endif
 
+#endif
 #if CONFIG_MUSE_HATCH
     /* Answers go out through the voice task, which display-only boards don't run.
      * v62: the collapsed "Options" button goes one line below the state word
@@ -4552,9 +7112,18 @@ static void build_overlays(void)
         int state_line = lv_font_get_line_height(muse_board->rim_controls ? &lv_font_unscii_16
                                                  : s_small ? &lv_font_unscii_8
                                                            : &lv_font_montserrat_20);
+        /* 1.0.21: the unread pill starts on the state row (y=172, covering the
+         * short Ready/在呢 word). update_chrome() moves it up to the date row
+         * (y=133) only while the system is busy (s_state_busy), so an idle
+         * screen keeps its date. */
+#if CONFIG_MUSE_PLUSH175
+        int open_y = s_h > 300 ? 172 : 22;
+#else
         int open_y = s_home ? (s_h > 300 ? 54 : 22) : state_top + state_line + 6;
+#endif
         muse_options_ui_start(s_w, s_h, muse_board->round, caption_font(), open_y);
     }
+    wb_unread_chip2();
 #endif
 
     /* The passcode lock's screens on the v1.0 home: on the top layer
@@ -4647,6 +7216,10 @@ static void build_overlays(void)
     /* The mic ring (muse_mic_ring.h): painted into every area on its way to
      * the panel, over everything LVGL draws (on_flush_start). */
     lv_display_add_event_cb(lv_display_get_default(), on_flush_start, LV_EVENT_FLUSH_START, NULL);
+#if CONFIG_MUSE_PLUSH175
+    lv_display_add_event_cb(lv_display_get_default(), on_flush_finish_plush,
+                            LV_EVENT_FLUSH_FINISH, NULL);
+#endif
     s_mic_ring_ready = true;
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     muse_subs_ui_init();   /* Live call subtitles: their band, below the ring */
@@ -4664,6 +7237,92 @@ static void mic_ring_sync(void)
         invalidate_ring();   /* its band only, not the screen */
     }
 }
+
+#if CONFIG_MUSE_PLUSH175
+/* 1.0.7 (ning): the status row yields, animated, and comes back.
+ * The red mic ring (10 px, inner circle r223) covered the row's
+ * top corners at y12 and still would at y17 (corner r230), so
+ * while capture runs -- a call's open mic, a PTT hold -- the row
+ * drops to y24 (corner r222, inside the ring; its bottom 56 just
+ * meets the time's ink top, the time/date never move). The turn
+ * dot (thinking/responding, mic off, ring off -- the two never
+ * show together) sits at (233,23) over the battery's left edge,
+ * so while it shows the dot spacer opens to 36 (row 185 wide:
+ * Wi-Fi ends x198, battery starts x246, the dot's box x224-244
+ * clear on both sides) and the row eases to y19 for the round
+ * chord. Neither: y17, spacer closed, the centred pair. One
+ * 240 ms ease for both motions, from wherever they currently are
+ * (a state flipping mid-flight retargets, never jumps), and the
+ * whole header band is invalidated each step so no icon residue
+ * survives; the ring and dot are flush-painted over the result. */
+#define PLUSH_STATUS_Y 20
+#define PLUSH_STATUS_RING_Y 26
+#define PLUSH_STATUS_DOT_Y 20
+#define PLUSH_DOT_SPACER_W 36
+static int s_plush_status_y = PLUSH_STATUS_Y;
+static int s_plush_spacer_w;
+static int s_plush_status_y_to = PLUSH_STATUS_Y;
+static int s_plush_spacer_w_to;
+static int s_plush_status_y_from = PLUSH_STATUS_Y;
+static int s_plush_spacer_w_from;
+static int s_plush_status_x, s_plush_status_x_to, s_plush_status_x_from;
+
+static void plush_status_anim_exec(void *var, int32_t v)
+{
+    (void)var;
+    s_plush_status_y = s_plush_status_y_from +
+        (s_plush_status_y_to - s_plush_status_y_from) * (int)v / 256;
+    s_plush_spacer_w = s_plush_spacer_w_from +
+        (s_plush_spacer_w_to - s_plush_spacer_w_from) * (int)v / 256;
+    s_plush_status_x = s_plush_status_x_from +
+        (s_plush_status_x_to - s_plush_status_x_from) * (int)v / 256;
+    if (s_plush_status_row) {
+        lv_obj_align(s_plush_status_row, LV_ALIGN_TOP_MID,
+                     s_plush_status_x, s_plush_status_y);
+    }
+    if (s_plush_dot_spacer) {
+        lv_obj_set_width(s_plush_dot_spacer, s_plush_spacer_w);
+    }
+    lv_area_t header = { 128, 6, 338, 60 };
+    lv_obj_invalidate_area(lv_layer_sys(), &header);
+}
+
+static void plush_status_layout_sync(void)
+{
+    if (!s_plush_status_row || !s_plush_dot_spacer) {
+        return;
+    }
+    bool ring = muse_mic_ring_on();
+    bool dot = muse_turn_dot_shown() != MUSE_TURN_DOT_OFF;
+    int y_to = ring ? PLUSH_STATUS_RING_Y : dot ? PLUSH_STATUS_DOT_Y : PLUSH_STATUS_Y;
+    int w_to = dot ? PLUSH_DOT_SPACER_W : 0;
+    /* 1.0.8 (ning): dot dead centre, Wi-Fi left, battery right.
+     * Battery unit (82) is wider than Wi-Fi (44), so a centred row
+     * puts the spacer centre 19 left of screen centre; shift the
+     * row right 19 while the dot shows and the dot sits exactly
+     * between the two icons. */
+    int x_to = dot ? 23 : 0;   /* (82-36)/2 since 1.0.10's narrower Wi-Fi */
+    if (y_to == s_plush_status_y_to && w_to == s_plush_spacer_w_to &&
+        x_to == s_plush_status_x_to) {
+        return;
+    }
+    s_plush_status_y_from = s_plush_status_y;
+    s_plush_spacer_w_from = s_plush_spacer_w;
+    s_plush_status_x_from = s_plush_status_x;
+    s_plush_status_y_to = y_to;
+    s_plush_spacer_w_to = w_to;
+    s_plush_status_x_to = x_to;
+    lv_anim_delete(s_plush_status_row, plush_status_anim_exec);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_plush_status_row);
+    lv_anim_set_exec_cb(&a, plush_status_anim_exec);
+    lv_anim_set_values(&a, 0, 256);
+    lv_anim_set_duration(&a, 240);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+#endif
 
 #if CONFIG_MUSE_APP_VIEW
 static atomic_int s_app_brightness;   /* an app's own, 0 for the person's setting */
@@ -4695,6 +7354,19 @@ bool muse_ui_settings_sliding(void)
 {
 #if CONFIG_MUSE_BAMBU175
     return s_settings_sliding;
+#else
+    return false;
+#endif
+}
+
+/* A bottom-edge push-up is armed/claimed (closing Settings), or the
+ * slide is moving: the settings list underneath must not detent-tick
+ * for the first 28 px before the close claims the touch (ning
+ * 2026-12-25: every push-up ticked). Any task. */
+bool muse_ui_settings_close_drag(void)
+{
+#if CONFIG_MUSE_BAMBU175
+    return s_settings_sliding || (s_setdrag_tracking && !s_setdrag_opening);
 #else
     return false;
 #endif
@@ -4754,21 +7426,21 @@ static bool passcode_busy(void)
  * No weather yet: the weather line stays empty, never invented.
  */
 static lv_obj_t *s_clock;
-/* Original watch faces (muse_watch175_face.c), written for this
- * open-source release: style 0 minimal (time, date, a weather text
- * line from Open-Meteo data, see below, and battery) and style 2
- * dot-matrix (dot digits, star field, English battery/weather arc
- * text; style inspired by PopkaStudio, MIT, original implementation,
- * no code or assets copied). Style numbering matches the author's
- * private build; its style 1 face is not in this tree and maps to
- * the minimal face. Drawn with LVGL primitives only, holding
- * nothing between draws. The watch175 data partition is kept in
- * the partition table for layout compatibility with existing
- * devices but is not read. */
-#define CLOCK_STYLES 3   /* 0 minimal + 2 dot-matrix (1 maps to 0) */
+ * (2 bold / 4 weather / 5 image / 35 ribbon / 17 arc), first as
+ * procedural redraws. v47 (ning explicitly approved 2026-12-19, own
+ * rendering code and Barlow font subsets are ported directly
+ * the weather artwork live in the watch175 data partition (mmap'd
+ * only while the clock shows, like LingTTS), never embedded in the
+ * app (PSRAM). Styles 0..4 = faces 2/4/5/35/17. */
+#define CLOCK_STYLES 3   /* 曜白 + 天气 + 点阵; 节日不是样式 (1.28) */
 static int s_clock_wx_code = -1;
 static int s_clock_wx_temp, s_clock_wx_low, s_clock_wx_high, s_clock_wx_hum;
 static bool s_clock_wx_valid;
+static lv_image_dsc_t s_f5_dsc, s_wx_dsc;
+static esp_partition_mmap_handle_t s_asset_map;
+static const uint8_t *s_asset_base;
+static uint32_t s_asset_total;
+static bool s_asset_mapped, s_asset_bad;
 static void clock175_img_release(void);
 static bool s_clock_shown, s_clock_wake_hold;
 static bool s_clock_enabled = true, s_clock_loaded;
@@ -4777,32 +7449,226 @@ static bool s_clock_enabled = true, s_clock_loaded;
  * in with always-on. Preview: picking a style flashes it full
  * screen so the tap visibly does something. */
 static bool s_clock_plugged_always = true;
-static bool s_clock_battery_dtap;   /* 1.19: default off (power) */
 static int64_t s_clock_sleep_since_us, s_clock_unplugged_since_us;
 static bool s_clock_expired;
 static int64_t s_clock_preview_until_us;
-static int s_clock_style;   /* 0 = minimal, 2 = dot-matrix */
+static int s_clock_style;   /* v55: always 0 = 曜白 */
 static char s_clock_wx_text[48];
 static SemaphoreHandle_t s_clock_wx_mux;
 static int64_t s_clock_last_key = -1;
+/* 1.16: the decoded weather icon (RGB565A8, PSRAM) used to be a
+ * function-local static in clock175_wx_image(), so clock175_img_release()
+ * could never free it: it stayed resident after leaving the weather
+ * face and squeezed local TTS (1.15: captions only, memory short).
+ * File scope now, freed on every hide path and on the pre-TTS request
+ * below; the next weather draw re-decodes it. */
+static uint8_t *s_wx_buf;
+static int s_wx_buf_code = -1;
+static bool s_wx_buf_night;
+static uint32_t s_wx_buf_bytes;
 /* 1.16 pre-TTS foreground release: the TTS worker is not the LVGL
  * task, so it only raises this flag; frame_tick_body (LVGL task)
- * does the actual free/cache-drop between draws. (In the author's
- * build this also returned the weather face's decoded icon and
- * asset mmap; this tree's face holds neither, so only the 1.20
- * full-screen picture is released.) */
+ * does the actual free/munmap/cache-drop between draws. */
 static atomic_bool s_clock_release_req;
+
+/* 1.27 festival screensaver (ning): normally the fixed face; on a
+ * festival date the clock face is replaced by that festival's base
+ * image pulled from the NAS/HA www (festivals/<name>.bin, raw
+ * 466x466 RGB565, background+circle pre-composited offline), with
+ * time/date drawn dynamically here. Nothing resident off-festival:
+ * the 434 KB buffer exists only while the clock shows, and every
+ * hide / pre-TTS path frees it (clock175_img_release). Fetch
+ * failure falls back to the normal face. 1.28 (ning): festival
+ * is NOT a selectable style -- whatever face the user picked
+ * (e.g. dot-matrix) stays normally, the festival image takes
+ * over automatically on the festival day only, and the next day
+ * the user's own face returns by itself. Manual preview is a
+ * separate settings action (next festival, 20 s), never a
+ * persistent style. */
+#define FEST_BYTES (466 * 466 * 2)
+typedef struct { const char *file; const char *cn; } fest_t;
+static const fest_t FESTS[8] = {
+    { "yuandan",  "\xe5\x85\x83\xe6\x97\xa6" },              /* 元旦 */
+    { "chunjie",  "\xe6\x98\xa5\xe8\x8a\x82" },              /* 春节 */
+    { "yuanxiao", "\xe5\x85\x83\xe5\xae\xb5" },              /* 元宵 */
+    { "duanwu",   "\xe7\xab\xaf\xe5\x8d\x88" },              /* 端午 */
+    { "zhongqiu", "\xe4\xb8\xad\xe7\xa7\x8b" },              /* 中秋 */
+    { "guoqing",  "\xe5\x9b\xbd\xe5\xba\x86" },              /* 国庆 */
+    { "dongzhi",  "\xe5\x86\xac\xe8\x87\xb3" },              /* 冬至 */
+    { "shengdan", "\xe5\x9c\xa3\xe8\xaf\x9e" },              /* 圣诞 */
+};
+/* Lunar/solar-term dates 2026-2028 (fest idx, y, m, d); fixed
+ * dates (元旦1/1 国庆10/1 圣诞12/25) are computed in code. */
+/* chunjie (fest 1) shows on both 除夕 and 初一 per ning 2026-12-28:
+ * 除夕 2026-02-16/2027-02-05/2028-01-25, 初一 the next day. */
+static const struct { int8_t fest; int16_t y; int8_t m, d; } FEST_DATES[] = {
+    {1,2026,2,16},{1,2026,2,17},{2,2026,3,3},{3,2026,6,19},{4,2026,9,25},{6,2026,12,22},
+    {1,2027,2,5},{1,2027,2,6},{2,2027,2,20},{3,2027,6,9},{4,2027,9,15},{6,2027,12,22},
+    {1,2028,1,25},{1,2028,1,26},{2,2028,2,9},{3,2028,5,28},{4,2028,10,3},{6,2028,12,21},
+};
+static uint8_t *s_fest_buf;
+static lv_image_dsc_t s_fest_dsc;
+static int s_fest_loaded = -1;          /* fest idx in s_fest_buf */
+static atomic_bool s_fest_fetching;
+static atomic_bool s_fest_ready;        /* fetch done -> tick redraws */
+static int64_t s_fest_last_try_us;
+static int s_fest_want = -1;            /* fest idx fetch task loads */
+static int s_fest_preview = -1;         /* manual preview fest idx */
+static int64_t s_fest_preview_until_us;
+
+static int64_t fest_days(int y, int m, int d)
+{
+    int yy = y - (m <= 2);
+    int era = (yy >= 0 ? yy : yy - 399) / 400;
+    unsigned yoe = (unsigned)(yy - era * 400);
+    unsigned doy = (153u * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int64_t)era * 146097 + (int64_t)doe;
+}
+/* Festival index for a date, or -1. */
+static int fest_on(int y, int m, int d)
+{
+    if (m == 1 && d == 1) return 0;
+    if (m == 10 && d == 1) return 5;
+    if (m == 12 && d == 25) return 7;
+    for (unsigned i = 0; i < sizeof(FEST_DATES) / sizeof(FEST_DATES[0]); i++)
+        if (FEST_DATES[i].y == y && FEST_DATES[i].m == m && FEST_DATES[i].d == d)
+            return FEST_DATES[i].fest;
+    return -1;
+}
+/* Next festival on/after today (manual 节日 style preview). */
+static int fest_next(int y, int m, int d)
+{
+    int64_t today = fest_days(y, m, d), best = INT64_MAX;
+    int best_fest = 7;
+    static const int8_t FIXED[3][3] = { {0,1,1}, {5,10,1}, {7,12,25} };
+    for (int yy = y; yy <= y + 1; yy++)
+        for (int i = 0; i < 3; i++) {
+            int64_t t = fest_days(yy, FIXED[i][1], FIXED[i][2]);
+            if (t >= today && t < best) { best = t; best_fest = FIXED[i][0]; }
+        }
+    for (unsigned i = 0; i < sizeof(FEST_DATES) / sizeof(FEST_DATES[0]); i++) {
+        int64_t t = fest_days(FEST_DATES[i].y, FEST_DATES[i].m, FEST_DATES[i].d);
+        if (t >= today && t < best) { best = t; best_fest = FEST_DATES[i].fest; }
+    }
+    return best_fest;
+}
+/* Which festival the clock should show now, or -1 for fixed face. */
+static int fest_effective(const struct tm *tm, bool time_ok)
+{
+    if (!time_ok) return -1;
+    int y = tm->tm_year + 1900, m = tm->tm_mon + 1, d = tm->tm_mday;
+    int today = fest_on(y, m, d);
+    if (today >= 0) return today;   /* festival day: auto, any style */
+    if (s_fest_preview >= 0 &&
+        esp_timer_get_time() < s_fest_preview_until_us)
+        return s_fest_preview;      /* manual preview only */
+    return -1;                      /* else the user's own face */
+}
+static void fest_fetch_task(void *arg)
+{
+    (void)arg;
+    int fest = s_fest_want;
+    char host[64];
+    muse_bambu175_host(host, sizeof(host));
+    uint8_t *buf = NULL;
+    bool ok = false;
+    if (host[0] && fest >= 0 && fest < 8) {
+        char url[160];
+        snprintf(url, sizeof(url), "http://%s/local/muse175/festivals/%s.bin",
+                 host, FESTS[fest].file);
+        esp_http_client_config_t cfg = {
+            .url = url, .timeout_ms = 10000,
+            .buffer_size = 4096, .buffer_size_tx = 1024,
+        };
+        esp_http_client_handle_t http = esp_http_client_init(&cfg);
+        if (http && esp_http_client_open(http, 0) == ESP_OK) {
+            int64_t total = esp_http_client_fetch_headers(http);
+            int status = esp_http_client_get_status_code(http);
+            ESP_LOGI(TAG, "fest175: GET %s -> %d total %lld", url, status,
+                     (long long)total);
+            if (status == 200 && total == FEST_BYTES) {
+                buf = heap_caps_malloc(FEST_BYTES,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                int64_t done = 0, last_us = esp_timer_get_time();
+                while (buf && done < total) {
+                    int n = esp_http_client_read(http, (char *)buf + done,
+                                                 (int)(total - done > 16384
+                                                       ? 16384 : total - done));
+                    if (n > 0) { done += n; last_us = esp_timer_get_time(); }
+                    else if (n < 0 || esp_timer_get_time() - last_us > 10000000)
+                        break;
+                }
+                ok = buf && done == total;
+                if (!ok) { heap_caps_free(buf); buf = NULL; }
+            }
+        }
+        if (http) esp_http_client_cleanup(http);
+    }
+    if (ok && (!s_clock_shown || s_fest_want != fest)) {
+        heap_caps_free(buf); buf = NULL; ok = false;  /* hidden mid-fetch */
+    }
+    if (ok) {
+        /* Publish: old buffer (other festival) goes back first. The
+         * LVGL task only reads s_fest_buf in on_clock_draw, and the
+         * clock is showing this festival, so swap then flag redraw. */
+        heap_caps_free(s_fest_buf);
+        s_fest_buf = buf;
+        s_fest_loaded = fest;
+        memset(&s_fest_dsc, 0, sizeof(s_fest_dsc));
+        s_fest_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+        s_fest_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+        s_fest_dsc.header.w = 466;
+        s_fest_dsc.header.h = 466;
+        s_fest_dsc.header.stride = 466 * 2;
+        s_fest_dsc.data_size = FEST_BYTES;
+        s_fest_dsc.data = buf;
+        atomic_store(&s_fest_ready, true);
+        ESP_LOGI(TAG, "fest175: %s loaded, free PSRAM %u", FESTS[fest].file,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    } else {
+        ESP_LOGW(TAG, "fest175: fetch failed (fest %d), fixed face stays", fest);
+    }
+    atomic_store(&s_fest_fetching, false);
+    vTaskDelete(NULL);
+}
+/* LVGL task (clock tick): start a fetch when the festival face is
+ * wanted but not resident. Never competes with a voice turn. */
+static void fest_maybe_fetch(int fest)
+{
+    if (fest < 0 || s_fest_loaded == fest) return;
+    if (atomic_load(&s_fest_fetching)) return;
+    int64_t now = esp_timer_get_time();
+    if (s_fest_last_try_us && now - s_fest_last_try_us < 10000000) return;
+    muse_wifi_status_t w;
+    muse_wifi_status(&w);
+    if (w.state != MUSE_WIFI_CONNECTED) return;
+    muse_mode_t mode = muse_state_mode(NULL);
+    if (mode == MUSE_MODE_SPEAKING || mode == MUSE_MODE_LISTENING ||
+        muse_voice_in_call()) return;
+#if CONFIG_MUSE_LINGTTS175
+    if (muse_lingtts175_speaking()) return;
+#endif
+    if (heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < 600 * 1024) return;
+    s_fest_want = fest;
+    s_fest_last_try_us = now;
+    atomic_store(&s_fest_fetching, true);
+    if (xTaskCreate(fest_fetch_task, "fest175", 8192, NULL, 3, NULL) != pdPASS)
+        atomic_store(&s_fest_fetching, false);
+}
+LV_FONT_DECLARE(muse_font_plush_time_74);
 
 /* 1.16 memory trace (ning: foreground-only loading): one line at
  * weather-face enter/exit, back-to-main and pre-TTS, so a hardware
  * log shows exactly what the face holds and returns. */
 static void clock175_log_psram(const char *where)
 {
-    ESP_LOGI(TAG, "clock175 mem %s: free PSRAM %u largest %u (style %d shown %d)",
+    ESP_LOGI(TAG, "clock175 mem %s: free PSRAM %u largest %u (style %d shown %d wx_buf %u mapped %d)",
              where,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
-             s_clock_style, s_clock_shown ? 1 : 0);
+             s_clock_style, s_clock_shown ? 1 : 0,
+             (unsigned)s_wx_buf_bytes, s_asset_mapped ? 1 : 0);
 }
 
 bool muse_ui_clock175_enabled(void)
@@ -4810,17 +7676,27 @@ bool muse_ui_clock175_enabled(void)
     if (!s_clock_loaded) {
         s_clock_loaded = true;
         nvs_handle_t h;
-        if (nvs_open("clock175", NVS_READONLY, &h) == ESP_OK) {
+        /* READWRITE for the one-time 1.29 migration below; the reads
+         * are the same as before. */
+        if (nvs_open("clock175", NVS_READWRITE, &h) == ESP_OK) {
             uint8_t v;
             if (nvs_get_u8(h, "on", &v) == ESP_OK) s_clock_enabled = v != 0;
             if (nvs_get_u8(h, "plug", &v) == ESP_OK) s_clock_plugged_always = v != 0;
-            if (nvs_get_u8(h, "dtbat", &v) == ESP_OK) s_clock_battery_dtap = v != 0;
-            /* This tree carries styles 0 (minimal) and 2
-             * (dot-matrix); a stored style3 of 1 (the private
-             * build's third face) and older style2/style values
-             * migrate to the minimal face. */
-            if (nvs_get_u8(h, "style3", &v) == ESP_OK && v < CLOCK_STYLES) {
-                s_clock_style = v == 2 ? 2 : 0;
+            /* 1.29: the battery double-tap switch is gone and true-dark
+             * low-power pause on battery is forced; erase its NVS item
+             * so a stale "on" cannot outlive the switch. */
+            if (nvs_erase_key(h, "dtbat") == ESP_OK) {
+                nvs_commit(h);
+                ESP_LOGI(TAG, "clock175: erased the removed battery double-tap NVS item (dtbat)");
+            }
+            /* v53: only 曜白/雪山/珊瑚. New key style3 (0..2).
+             * Migrate style2 (0=2大字,1=4天气,2=5图片,3=35色带,4=17弧线):
+             * kept faces map 0->0, 2->1, 3->2; removed 1/4 -> 曜白.
+             * Older style (0 B1,1 B2,2..6 faces) likewise. */
+            if (nvs_get_u8(h, "style3", &v) == ESP_OK && v <= 3) {
+                /* 1.28: old style 3 was 节日, no longer a style;
+                 * migrate to dot-matrix (ning's usual face). */
+                s_clock_style = v == 3 ? 2 : v;
             } else if (nvs_get_u8(h, "style2", &v) == ESP_OK && v < 5) {
                 static const int8_t MIG[5] = {0, 0, 0, 0, 0};
                 s_clock_style = MIG[v];
@@ -4866,24 +7742,30 @@ void muse_ui_clock175_set_plugged_always(bool on)
     ESP_LOGI(TAG, "clock175: plugged always-on %s", on ? "on" : "off");
 }
 
-bool muse_ui_clock175_battery_double_tap(void)
+/* 1.35: Display > Night sleep: inside the scheduled window the screen-off
+ * clock stays hidden (true dark, panel off) and Wi-Fi may nap on battery.
+ * Uses local time; before the clock is ever set there is nothing to
+ * schedule on and the window is inactive. */
+bool muse_ui_night_sleep_active(void)
 {
-    (void)muse_ui_clock175_enabled();
-    return s_clock_battery_dtap;
-}
-
-void muse_ui_clock175_set_battery_double_tap(bool on)
-{
-    (void)muse_ui_clock175_enabled();
-    s_clock_battery_dtap = on;
-    nvs_handle_t h;
-    if (nvs_open("clock175", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, "dtbat", on ? 1 : 0);
-        nvs_commit(h);
-        nvs_close(h);
+#if CONFIG_MUSE_BAMBU175
+    if (!muse_settings_night_sleep()) {
+        return false;
     }
-    ESP_LOGI(TAG, "clock175: battery double-tap %s%s", on ? "on" : "off",
-             on ? " (touch keeps scanning while dark, standby much shorter)" : "");
+    struct tm tm;
+    if (!muse_clock_local(&tm)) {
+        return false;
+    }
+    int now = tm.tm_hour * 60 + tm.tm_min;
+    int start = muse_settings_night_start_min();
+    int end = muse_settings_night_end_min();
+    if (start == end) {
+        return false;
+    }
+    return start < end ? (now >= start && now < end) : (now >= start || now < end);
+#else
+    return false;
+#endif
 }
 
 int muse_ui_clock175_style(void)
@@ -4895,7 +7777,7 @@ int muse_ui_clock175_style(void)
 void muse_ui_clock175_set_style(int style)
 {
     (void)muse_ui_clock175_enabled();
-    s_clock_style = style == 2 ? 2 : 0;   /* 1 is not in this tree */
+    s_clock_style = (style >= 0 && style < CLOCK_STYLES) ? style : 0;
     nvs_handle_t h;
     if (nvs_open("clock175", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_u8(h, "style3", (uint8_t)s_clock_style);
@@ -4904,7 +7786,7 @@ void muse_ui_clock175_set_style(int style)
     }
     s_clock_last_key = -1;
     if (s_clock) lv_obj_invalidate(s_clock);
-    static const char *const NAMES[CLOCK_STYLES] = { "minimal", "minimal", "dot" };
+    static const char *const NAMES[CLOCK_STYLES] = { "yaobai", "weather", "dot" };
     ESP_LOGI(TAG, "clock175: style %s", NAMES[s_clock_style]);
 }
 
@@ -4919,6 +7801,28 @@ void muse_ui_clock175_preview(void)
     lv_obj_move_foreground(s_clock);
     ESP_LOGI(TAG, "clock175: preview style %d", s_clock_style);
     clock175_log_psram("enter preview");
+}
+
+/* 1.28: manual festival preview (settings action, not a style):
+ * shows today/next festival for 20 s to allow the LAN fetch;
+ * the user's picked face is untouched and returns after. */
+void muse_ui_clock175_fest_preview(void)
+{
+    if (!s_clock) return;
+    struct tm tm;
+    if (!muse_clock_local(&tm)) return;
+    int y = tm.tm_year + 1900, m = tm.tm_mon + 1, d = tm.tm_mday;
+    int today = fest_on(y, m, d);
+    s_fest_preview = today >= 0 ? today : fest_next(y, m, d);
+    s_fest_preview_until_us = esp_timer_get_time() + 20000000;
+    s_fest_last_try_us = 0;   /* fetch immediately */
+    s_clock_preview_until_us = s_fest_preview_until_us;
+    s_clock_shown = true;
+    s_clock_last_key = -1;
+    lv_obj_remove_flag(s_clock, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_invalidate(s_clock);
+    lv_obj_move_foreground(s_clock);
+    ESP_LOGI(TAG, "clock175: festival preview %s", FESTS[s_fest_preview].file);
 }
 
 bool muse_ui_clock175_showing(void)
@@ -4957,31 +7861,224 @@ static void on_clock_event(lv_event_t *e)
     }
 }
 
-/* This tree's face holds no decoded assets, so there is nothing
- * to return on hide; kept as the single hide-path hook the clock
- * event handler calls. */
+/* v47 asset blob (watch175 partition, mmap'd only while the clock
+ * shows): 64B header "W175" ver2, face5 raw RGB565 (original TYPE
+ * background JPEG decoded offline), weather artwork directory +
+ * original compressed icon bytes. Bad/missing asset: faces still
+ * draw without image/icon, never a crash. */
+static uint32_t asset_u32(const uint8_t *p)
+{
+    uint32_t v; memcpy(&v, p, 4); return v;
+}
+static uint16_t asset_u16(const uint8_t *p)
+{
+    uint16_t v; memcpy(&v, p, 2); return v;
+}
+static void clock175_asset_ensure(void)
+{
+    if (s_asset_mapped || s_asset_bad) return;
+    const esp_partition_t *part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x42, "watch175");
+    const void *ptr = NULL;
+    if (!part || esp_partition_mmap(part, 0, part->size,
+                                    ESP_PARTITION_MMAP_DATA, &ptr,
+                                    &s_asset_map) != ESP_OK || !ptr) {
+        s_asset_bad = true;
+        ESP_LOGW(TAG, "clock175: watch175 partition missing/unmappable");
+        return;
+    }
+    const uint8_t *h = ptr;
+    uint16_t ver = asset_u16(h + 4);
+    uint32_t total = asset_u32(h + 8);
+    if (memcmp(h, "W175", 4) || ver != 2 || total < 64 || total > part->size) {
+        esp_partition_munmap(s_asset_map);
+        s_asset_bad = true;
+        ESP_LOGW(TAG, "clock175: watch175 asset header bad (ver %u total %u)",
+                 ver, (unsigned)total);
+        return;
+    }
+    s_asset_base = h;
+    s_asset_total = total;
+    s_asset_mapped = true;
+    ESP_LOGI(TAG, "clock175: watch175 assets mmap %u bytes", (unsigned)total);
+}
+static const lv_image_dsc_t *clock175_face5_image(void)
+{
+    clock175_asset_ensure();
+    if (!s_asset_mapped) return NULL;
+    uint32_t off = asset_u32(s_asset_base + 16), len = asset_u32(s_asset_base + 20);
+    uint16_t w = asset_u16(s_asset_base + 24), hh = asset_u16(s_asset_base + 26);
+    if (!w || !hh || off + len > s_asset_total || len < (uint32_t)w * hh * 2)
+        return NULL;
+    memset(&s_f5_dsc, 0, sizeof(s_f5_dsc));
+    s_f5_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_f5_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_f5_dsc.header.w = w;
+    s_f5_dsc.header.h = hh;
+    s_f5_dsc.header.stride = w * 2;
+    s_f5_dsc.data_size = (size_t)w * hh * 2;
+    s_f5_dsc.data = s_asset_base + off;
+    return &s_f5_dsc;
+}
+static const lv_image_dsc_t *clock175_wx_image(int code, bool night)
+{
+    clock175_asset_ensure();
+    if (!s_asset_mapped) return NULL;
+    uint32_t dir = asset_u32(s_asset_base + 28);
+    uint16_t count = asset_u16(s_asset_base + 32);
+    uint16_t entry_len = asset_u16(s_asset_base + 34);
+    if (entry_len < 24 || dir + (uint32_t)count * entry_len > s_asset_total)
+        return NULL;
+    const uint8_t *best = NULL;
+    for (int pass = 0; pass < 2 && !best; pass++) {
+        for (int i = 0; i < count; i++) {
+            const uint8_t *e = s_asset_base + dir + i * entry_len;
+            int16_t ecode; memcpy(&ecode, e, 2);
+            if (ecode != code) continue;
+            if (pass == 0 && (e[2] != 0) != night) continue;
+            best = e;
+            break;
+        }
+    }
+    if (!best) return NULL;
+    uint32_t off = asset_u32(best + 12), len = asset_u32(best + 16);
+    if (off + len > s_asset_total || len < 12) return NULL;
+    /* 1.12 root cause: artwork is LVGL RLE-compressed RGB565, but
+     * LV_BIN_DECODER_RAM_LOAD/LV_USE_RLE were never enabled (enabling
+     * them hits an LVGL -Werror format bug), so the icon silently
+     * never drew (v52 hardware, 1.11 blank face). Decode the RLE
+     * here (blk=2) into RGB565A8, black -> transparent so the icon
+     * sits on the background image; cache one icon in PSRAM. */
+    uint16_t w = asset_u16(best + 4), hh = asset_u16(best + 6);
+    if (s_wx_buf && s_wx_buf_code == code && s_wx_buf_night == night &&
+        s_wx_dsc.header.w == w && s_wx_dsc.header.h == hh)
+        return &s_wx_dsc;
+    const uint8_t *src = s_asset_base + off;
+    uint32_t method = asset_u32(src), csize = asset_u32(src + 4);
+    uint32_t dsize = asset_u32(src + 8);
+    if (method != 1 || csize + 12 != len || dsize != (uint32_t)w * hh * 2)
+        return NULL;
+    uint32_t total = dsize + (uint32_t)w * hh;   /* colour + alpha */
+    uint8_t *buf = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = heap_caps_malloc(total, MALLOC_CAP_8BIT);
+    if (!buf) return NULL;
+    const uint8_t *in = src + 12, *in_end = in + csize;
+    uint8_t *out = buf, *out_end = buf + dsize;
+    while (in < in_end && out < out_end) {
+        uint8_t ctrl = *in++;
+        if (ctrl & 0x80) {
+            uint32_t n = 2u * (ctrl & 0x7f);
+            if (in + n > in_end || out + n > out_end) break;
+            memcpy(out, in, n); in += n; out += n;
+        } else {
+            if (in + 2 > in_end || out + 2u * ctrl > out_end) break;
+            for (int i = 0; i < ctrl; i++) { memcpy(out, in, 2); out += 2; }
+            in += 2;
+        }
+    }
+    if (out != out_end) { heap_caps_free(buf); return NULL; }
+    uint8_t *alpha = buf + dsize;
+    for (uint32_t i = 0; i < (uint32_t)w * hh; i++) {
+        uint16_t v; memcpy(&v, buf + i * 2, 2);
+        int r = (v >> 11) & 31, g = (v >> 5) & 63, b = v & 31;
+        int m = r * 8; if (g * 4 > m) m = g * 4; if (b * 8 > m) m = b * 8;
+        alpha[i] = m > 255 ? 255 : (uint8_t)m;
+    }
+    heap_caps_free(s_wx_buf);
+    s_wx_buf = buf; s_wx_buf_code = code; s_wx_buf_night = night;
+    s_wx_buf_bytes = total;
+    memset(&s_wx_dsc, 0, sizeof(s_wx_dsc));
+    s_wx_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_wx_dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
+    s_wx_dsc.header.w = w;
+    s_wx_dsc.header.h = hh;
+    s_wx_dsc.header.stride = w * 2;
+    s_wx_dsc.data_size = total;
+    s_wx_dsc.data = buf;
+    ESP_LOGI(TAG, "clock175: wx icon code %d night %d decoded %ux%u",
+             code, night, w, hh);
+    return &s_wx_dsc;
+}
+/* LVGL task only (hide paths, frame tick). 1.16: return everything
+ * the weather face holds -- decoded icon buffer, LVGL image-cache
+ * entries for the icon/background descriptors, and the watch175
+ * partition mmap (its window also counts against PSRAM capacity).
+ * The background pixels themselves are mmap'd flash, never copied.
+ * Safe while the clock is still showing (pre-TTS request): the
+ * rendered frame stays up, and the next draw re-mmaps/re-decodes
+ * via on_clock_draw. Idempotent; logs only when something went. */
 static void clock175_img_release(void)
 {
+    bool had_wx = s_wx_buf != NULL;
+    bool had_map = s_asset_mapped;
+    bool had_fest = s_fest_buf != NULL;
+    if (!had_wx && !had_map && !had_fest) return;
+    /* Drop cache entries before the pixels they may reference go.
+     * CONFIG_LV_CACHE_DEF_SIZE=0 in this build, so today this is a
+     * no-op; it keeps the release correct if the cache is enabled. */
+    lv_image_cache_drop(&s_wx_dsc);
+    lv_image_cache_drop(&s_f5_dsc);
+    lv_image_cache_drop(&s_fest_dsc);
+    heap_caps_free(s_fest_buf);
+    s_fest_buf = NULL;
+    s_fest_loaded = -1;
+    s_fest_dsc.data = NULL;
+    s_fest_last_try_us = 0;   /* refetch on next festival showing */
+    s_fest_want = -1;         /* in-flight fetch drops its buffer */
+    heap_caps_free(s_wx_buf);
+    s_wx_buf = NULL;
+    s_wx_buf_code = -1;
+    s_wx_dsc.data = NULL;
+    s_f5_dsc.data = NULL;
+    if (had_map) {
+        esp_partition_munmap(s_asset_map);
+        s_asset_mapped = false;
+        s_asset_base = NULL;
+        s_asset_total = 0;
+    }
+    clock175_log_psram("released (exit/back-to-main/pre-TTS)");
+    s_wx_buf_bytes = 0;   /* after the log: it reports what went back */
 }
 
 /* 1.16: any task (the TTS worker before it allocates its arenas).
  * True when something is resident and the caller should wait for
  * muse_ui_clock175_release_done(); false when there is nothing to
  * return, so speech is not delayed a frame for nothing.
- * 1.20: the full-screen picture counts as resident -- its
+ * 1.20: the full-screen picture counts as resident too -- its
  * 434 KB buffer used to stay until tapped away, squeezing the
  * next long TTS sentence into captions only. Speech starting
  * takes the picture down (clock175_release_poll); the next pushed
  * image reallocates the buffer in muse_ui_image_draw(). */
 bool muse_ui_clock175_release_request(void)
 {
-    if (!s_image_buf) return false;
+    if (!s_wx_buf && !s_asset_mapped && !s_image_buf && !s_fest_buf) return false;
     atomic_store(&s_clock_release_req, true);
     return true;
 }
 bool muse_ui_clock175_release_done(void)
 {
     return !atomic_load(&s_clock_release_req);
+}
+/* 1.0.2: same release, waited on -- for the chat-session connect
+ * and the first voice-call allocation, which 1.0.1 starved beside
+ * the plush buffer. Foreground residents (weather/festival/full-
+ * screen picture, up to ~434 KB) go back to PSRAM first; the plush
+ * character itself is never released, so the theme holds through
+ * the call. Any task; bounded wait, then proceed either way. */
+void muse_ui_foreground_release_wait(int timeout_ms)
+{
+    if (!muse_ui_clock175_release_request()) {
+        return;
+    }
+    int waited_ms = 0;
+    while (!muse_ui_clock175_release_done() && waited_ms < timeout_ms) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+        waited_ms += 5;
+    }
+    ESP_LOGI(TAG, "foreground release %s after %d ms: free PSRAM %u largest %u",
+             muse_ui_clock175_release_done() ? "done" : "TIMED OUT", waited_ms,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
 }
 /* Frame tick (LVGL task): service the pre-TTS request between
  * draws. Also drops image-cache entries for the avatar face
@@ -4996,6 +8093,7 @@ bool muse_ui_clock175_release_done(void)
 static void clock175_release_poll(void)
 {
     if (!atomic_exchange(&s_clock_release_req, false)) return;
+    clock175_img_release();
     if (s_image_buf) {
         lv_image_cache_drop(&s_image_dsc);   /* before the pixels go */
         image_hide_locked();
@@ -5028,10 +8126,41 @@ static void on_clock_draw(lv_event_t *e)
         data.code = s_clock_wx_code;
         xSemaphoreGive(s_clock_wx_mux);
     }
+    int fest_pre = fest_effective(&data.time, data.time_ok);
+    (void)fest_pre;
     muse_power_t pw = muse_state_power();
     data.battery_valid = pw.battery_pct >= 0;
     data.battery = pw.battery_pct;
     data.charging = pw.charging;
+    /* 1.27: festival face when resident; else fixed face (fetch is
+     * kicked from clock175_tick, redraw on s_fest_ready). */
+    int fest = fest_effective(&data.time, data.time_ok);
+    if (fest >= 0 && s_fest_buf && s_fest_loaded == fest) {
+        lv_draw_image_dsc_t image; lv_draw_image_dsc_init(&image);
+        image.src = &s_fest_dsc;
+        image.pivot = (lv_point_t){0, 0};
+        image.scale_x = image.scale_y = 256;
+        lv_area_t full = {area.x1, area.y1, area.x1 + 465, area.y1 + 465};
+        lv_draw_image(layer, &image, &full);
+        char tbuf[16], dbuf[48];
+        if (data.time_ok)
+            snprintf(tbuf, sizeof(tbuf), "%02d:%02d",
+                     data.time.tm_hour, data.time.tm_min);
+        else
+            snprintf(tbuf, sizeof(tbuf), "--:--");
+        snprintf(dbuf, sizeof(dbuf), "%d\xe6\x9c\x88%d\xe6\x97\xa5 %s",
+                 data.time.tm_mon + 1, data.time.tm_mday, FESTS[fest].cn);
+        lv_draw_label_dsc_t l; lv_draw_label_dsc_init(&l);
+        l.color = lv_color_hex(0xFFF8E8); l.align = LV_TEXT_ALIGN_CENTER;
+        l.font = &muse_font_plush_time_74; l.text = tbuf; l.text_local = 1;
+        lv_area_t ta = {area.x1, area.y1 + 306, area.x1 + 465, area.y1 + 306 + 70};
+        lv_draw_label(layer, &l, &ta);
+        l.color = lv_color_hex(0xECC780);
+        l.font = caption_font(); l.text = dbuf;  /* Montserrat+CJK fallback: digits+中文 */
+        lv_area_t da = {area.x1, area.y1 + 388, area.x1 + 465, area.y1 + 388 + 30};
+        lv_draw_label(layer, &l, &da);
+        return;
+    }
     muse_face_render(layer, &area, s_clock_style, &data);
 }
 
@@ -5062,17 +8191,34 @@ static void clock175_tick(void)
     if (!s_clock_shown || !s_clock) return;
     struct tm tm;
     bool time_ok = muse_clock_local(&tm);
+    int fest = fest_effective(&tm, time_ok);
+    fest_maybe_fetch(fest);
+    if (atomic_exchange(&s_fest_ready, false)) s_clock_last_key = -1;
     if (!time_ok) memset(&tm, 0, sizeof(tm));
     muse_power_t pw = muse_state_power();
-    int64_t key = (int64_t)s_clock_style << 56 |
+    int64_t key = (int64_t)(s_clock_style + (fest + 1) * 8 +
+                            (s_fest_loaded == fest && fest >= 0 ? 64 : 0)) << 56 |
                   (int64_t)(time_ok ? 1 : 0) << 55 |
+                  (int64_t)(pw.charging ? 1 : 0) << 54 |  /* dot-face battery arc recolours on plug */
                   (int64_t)tm.tm_yday << 40 | (int64_t)tm.tm_hour << 32 |
                   (int64_t)tm.tm_min << 24 |
                   (int64_t)((s_clock_wx_temp + 64) & 0xff) << 16 |
                   (int64_t)(s_clock_wx_valid ? (s_clock_wx_code + 1) : 0) << 8 |
                   (pw.battery_pct & 0xff);
-    if (key == s_clock_last_key) return;
+    /* 1.0.9 (ning): dot face colon blinks per second -- repaint
+     * only the colon box, not the whole face. */
+    static int s_colon_parity = -1;
+    int parity = (s_clock_style == 2 && fest < 0 && time_ok) ? (tm.tm_sec & 1) : -1;
+    if (key == s_clock_last_key) {
+        if (parity >= 0 && parity != s_colon_parity) {
+            s_colon_parity = parity;
+            lv_area_t colon = {220, 178, 246, 230};
+            lv_obj_invalidate_area(s_clock, &colon);
+        }
+        return;
+    }
     s_clock_last_key = key;
+    s_colon_parity = parity;
     lv_obj_invalidate(s_clock);
 }
 
@@ -5512,11 +8658,16 @@ static bool update_sleep(void)
             s_clock_expired = true;
     }
     bool want_clock = asleep && muse_ui_clock175_enabled() && s_clock &&
-                      !s_clock_expired;
+                      !s_clock_expired && !muse_ui_night_sleep_active();
 #else
     bool want_clock = false;
 #endif
     if (asleep && !s_dark) {
+#if CONFIG_MUSE_BAMBU175
+        s_dark_since_us = esp_timer_get_time();   /* 1.29: waking needs the dark spell */
+        s_waking_start_us = 0;
+        atomic_store(&s_snore_cancel, true);      /* dark: no snore into the clock */
+#endif
         if (s_home) {
             muse_passcode_screen_off(passcode_busy());   /* the lock at screen-off */
             muse_passcode_ui_screen_off();               /* an open keypad goes: a wake shows the locked face */
@@ -5571,6 +8722,22 @@ static bool update_sleep(void)
 #endif
     } else if (!asleep && s_dark) {
         s_dark = false;
+#if CONFIG_MUSE_BAMBU175
+        /* 1.29 waking stretch: a user wake after a real dark spell
+         * only -- a push wake stamped s_push_wake_until_us on its
+         * way in (night pushes never perform), and a quick off/on
+         * under 3 s is not a wake-up. The pose feed below cancels
+         * it if a turn takes the face. */
+        {
+            int64_t now_us = esp_timer_get_time();
+            if (now_us >= atomic_load(&s_push_wake_until_us) && s_dark_since_us &&
+                now_us - s_dark_since_us > 3000000LL) {
+                s_waking_start_us = now_us;
+            }
+            atomic_store(&s_push_wake_until_us, 0);
+            s_dark_since_us = 0;
+        }
+#endif
         if (s_home) {
             muse_passcode_screen_on();   /* "After 5 min": locks here once they passed, before a frame shows */
         }
@@ -5647,6 +8814,10 @@ static void update_card_wake(void)
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     uint8_t pct;
     if (mg_ble_update_ui(&pct)) {
+#if CONFIG_MUSE_BAMBU175
+        if (muse_state_asleep())  /* 1.29: not a user wake, no stretch */
+            atomic_store(&s_push_wake_until_us, esp_timer_get_time() + 2000000LL);
+#endif
         if (muse_state_asleep()) muse_state_set_asleep(false);
         muse_state_poke();
     }
@@ -5679,9 +8850,31 @@ static void stuck_flag_fallback(void)
 
 static void update_chrome(float now)
 {
-    muse_options_ui_tick(face_shown() && !muse_voice_in_call() && !s_image_dsc.data &&
-                         muse_state_mode(NULL) != MUSE_MODE_LISTENING &&
-                         lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN));
+    bool opt_avail = face_shown() && !muse_voice_in_call() && !s_image_dsc.data &&
+                     muse_state_mode(NULL) != MUSE_MODE_LISTENING &&
+                     lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN);
+#if CONFIG_MUSE_BAMBU175
+    wb_options_tick(opt_avail);   /* system choice lives in the card stack */
+#endif
+    muse_options_ui_tick(opt_avail);
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.21: pill placement follows the system state:
+     * - idle (Ready/在呢): pill stays on the state row (y=172) and covers the
+     *   short word; the date row stays visible.
+     * - busy (working / thinking / listening / speaking / approval / server
+     *   activity text): pill moves up onto the date row (y=133..165, between
+     *   the clock ink at 110 and the state row at 176) and the date hides;
+     *   the state row stays whole so long activity text never peeks out.
+     * ANSWER_READ still hides the date through hides[] as before. */
+    if (s_plush_date_lbl && s_h > 300) {
+        bool up = s_state_busy;
+        muse_options_ui_pill_set_y(up ? 133 : 172);
+        bool hide_date = (up && muse_options_ui_pill_visible()) || s_answer == ANSWER_READ;
+        if (lv_obj_has_flag(s_plush_date_lbl, LV_OBJ_FLAG_HIDDEN) != hide_date) {
+            lv_obj_set_flag(s_plush_date_lbl, LV_OBJ_FLAG_HIDDEN, hide_date);
+        }
+    }
+#endif
     if (now < s_next_settings_tick) {
         return;
     }
@@ -5730,6 +8923,16 @@ static void update_chrome(float now)
 #endif
         bool bench = muse_home_bench_shown();   /* the "Bench" mark takes their place */
         int shown = dot * 2 + (page && subpage) + (locked ? 8 : 0) + (bench ? 16 : 0);
+#if CONFIG_MUSE_PLUSH175
+        /* 1.0.10 (ning): no page dots during a call -- the dark dots
+         * at the bottom sat on the character; the waveform owns the
+         * bottom arc while a call runs. */
+        bool wave_call = muse_voice_in_call();
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+        wave_call = wave_call || muse_call_active();
+#endif
+        shown += 128;   /* 1.0.11 (ning): no page dots on the plush face at all */ (void)wave_call;
+#endif
 #if CONFIG_MUSE_BAMBU175
         shown += page ? 32 : 0;   /* dots hide under the overlay, whatever the page under it */
         shown += muse_bambu175_enabled() ? 0 : 64;   /* v32: one page, no dots */
@@ -5740,7 +8943,9 @@ static void update_chrome(float now)
                 /* None on the Settings list either (the cards
                  * run to the bottom), nor on the locked face (its lock glyph
                  * takes their place, muse_home.c), nor while "Bench" shows. */
-#if CONFIG_MUSE_BAMBU175
+#if CONFIG_MUSE_PLUSH175
+                lv_obj_set_flag(s_dots[i], LV_OBJ_FLAG_HIDDEN, true);
+#elif CONFIG_MUSE_BAMBU175
                 lv_obj_set_flag(s_dots[i], LV_OBJ_FLAG_HIDDEN,
                                 page || locked || bench || !muse_bambu175_enabled());
 #else
@@ -5858,7 +9063,11 @@ static void update_chrome(float now)
             /* 1.01: hidden while Hey Muse is off, so the status row
              * re-centres Wi-Fi/battery as a pair; shown between them
              * while it is on (dim paused, accent listening). */
+#if CONFIG_MUSE_PLUSH175
+            lv_obj_add_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN);
+#else
             lv_obj_set_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN, listen == 0);
+#endif
             color_mic(s_listen_icon, listen == 2 ? COLOR_ACCENT : COLOR_DIM);
         }
         s_shown_listen = listen;
@@ -6123,6 +9332,10 @@ static void invalidate_meter(void)
 
 static void set_meter_visible(bool visible)
 {
+#if CONFIG_MUSE_PLUSH175
+    (void)visible;   /* 1.0.11: no meter objects exist on the plush face */
+    return;
+#endif
     if (s_small || s_home || visible == s_meter_visible) {
         return;
     }
@@ -6205,14 +9418,59 @@ static void set_full_reply(bool on)
 }
 #endif
 
+/* 1.0.25: true when the caption is a page of an unread push card's message.
+ * The caption page is NOT a verbatim substring of the card text: the pager
+ * (muse_hatch_caption_at) wraps lines and joins them with '\n', and
+ * muse_text_strip_markdown drops markdown punctuation. So both sides are
+ * normalized (whitespace + markdown chars removed) before the containment
+ * test; a page is always a contiguous run of the original characters. */
+static void wb_norm_text(const char *src, char *dst, size_t cap)
+{
+    size_t k = 0;
+    for (const unsigned char *p = (const unsigned char *)src; p && *p && k + 1 < cap; ++p) {
+        unsigned char c = *p;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+        if (c == '*' || c == '`' || c == '#' || c == '_' || c == '~' || c == '>') continue;
+        dst[k++] = (char)c;
+    }
+    dst[k] = '\0';
+}
+static bool caption_matches_unread(const char *shown)
+{
+    if (!shown || strlen(shown) < 9) return false;   /* ignore tiny coincidences */
+    static char s_cap_norm[512];
+    static char s_msg_norm[800];
+    wb_norm_text(shown, s_cap_norm, sizeof(s_cap_norm));
+    size_t clen = strlen(s_cap_norm);
+    if (clen < 9) return false;
+    for (int i = 0; i < s_unread_n; i++) {
+        if (!s_unread_msg[i][0]) continue;
+        wb_norm_text(s_unread_msg[i], s_msg_norm, sizeof(s_msg_norm));
+        /* 1.0.26: the caption can keep the push marker prefix the card text
+         * has stripped ("【圆屏】…"): a page's tail after dropping the leading
+         * marker is a contiguous run of the card message. Try each small
+         * leading offset (up to 24 bytes ≈ two bracketed tokens). */
+        for (size_t k = 0; k + 9 <= clen && k <= 24; k++) {
+            if (strstr(s_msg_norm, s_cap_norm + k)) return true;
+        }
+    }
+    return false;
+}
+
 static void update_status(muse_mode_t mode, float now)
 {
+#if CONFIG_MUSE_PLUSH175
+    uint32_t accent = 0xffffff;   /* 1.0.2: no pixel-theme accent colours */
+#else
     uint32_t accent = muse_pixel_accent(mode);
+#endif
     const char *name = mode == MUSE_MODE_IDLE ? s_idle_name : MODE_NAMES[mode];
     if (mode == MUSE_MODE_THINKING && muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING) {
         name = "Working";   /* sentence case, as MODE_NAMES */
+#if !CONFIG_MUSE_PLUSH175
         uint32_t working = muse_pixel_working_accent();
         if (working) accent = working;   /* the ring and label match the working avatar */
+#endif
     }
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     const char *call_name = muse_voice_call_label();
@@ -6240,8 +9498,12 @@ static void update_status(muse_mode_t mode, float now)
                                    ? s_presence : MUSE_PRESENCE_UNKNOWN;
     if (presence == MUSE_PRESENCE_BUSY) {
         name = "Working";
+#if CONFIG_MUSE_PLUSH175
+        accent = 0xffffff;
+#else
         uint32_t working = muse_pixel_working_accent();
         accent = working ? working : muse_pixel_accent(MUSE_MODE_THINKING);
+#endif
     } else if (presence == MUSE_PRESENCE_APPROVAL) {
         name = "Needs approval";
         accent = COLOR_APPROVAL;
@@ -6364,7 +9626,30 @@ static void update_status(muse_mode_t mode, float now)
 
     MUSE_CAPTION_BSS static char caption[MUSE_CAPTION_MAX];
     bool fresh = muse_state_caption(caption, sizeof(caption), &s_caption_version);
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.21: a card over the character (push card or the system's full-screen
+     * image push) suppresses the caption below the character for as long as
+     * it is up. The flag used to be recomputed only when the caption text
+     * changed, so a card arriving over an unchanged caption left it visible.
+     * Forcing fresh on every card up/down edge re-applies the hidden flag. */
+    bool card_up = notify_card_active() || s_image_dsc.data != NULL ||
+                   caption_matches_unread(caption);
+    static bool s_card_up_prev;
+    if (card_up != s_card_up_prev) {
+        s_card_up_prev = card_up;
+        fresh = true;
+    }
+#else
+    bool card_up = notify_card_active();
+#endif
     const char *shown = caption;
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.11 (ning): no "Muse 挂断了" line after a call. */
+    if (strstr(shown, "\xe6\x8c\x82\xe6\x96\xad\xe4\xba\x86") ||
+        strstr(shown, "CALL ENDED") || strstr(shown, "ENDED THE CALL")) {
+        shown = "";
+    }
+#endif
     int answer = -1;
     bool relaid = false;   /* the read page moved under the reply showing */
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
@@ -6382,10 +9667,11 @@ static void update_status(muse_mode_t mode, float now)
 #endif
         if (muse_settings_text_size() != s_read_size) {
             layout_read(muse_settings_text_size());
-            if (s_page_for == ANSWER_READ) {
+            layout_heard(muse_settings_text_size(), s_ring_in);   /* 1.36 */
+            if (s_page_for == ANSWER_READ || s_page_for == ANSWER_HEARD) {
                 s_page_for = -1;   /* its pages wrap again for the new size */
             }
-            relaid = s_answer == ANSWER_READ;   /* set_answer() puts the label in its new place */
+            relaid = s_answer == ANSWER_READ || s_answer == ANSWER_HEARD;   /* set_answer() puts the label in its new place */
         }
         if (layout != s_page_for) {
             s_page_for = layout;
@@ -6441,6 +9727,20 @@ static void update_status(muse_mode_t mode, float now)
             shown = live_caption_tail(shown, &s_answers[answer], lv_obj_get_style_text_font(lbl, 0));
         }
         lv_label_set_text(lbl, shown);
+#if CONFIG_MUSE_PLUSH175
+        /* 1.0.12: capsule hugs the text, vertically centred, in
+         * the call (reply) and long-press (caption) alike; the
+         * centre stays below the chest. */
+        if (answer >= 0) {
+            const answer_layout_t *l = &s_answers[answer];
+            plush_capsule_fit(lbl, shown, l->w / l->scale,
+                              l->top + l->h / 2);
+        } else if (lbl == s_caption_lbl && !s_small && !s_home) {
+            plush_capsule_fit(lbl, shown, CAPTION_W,
+                              lv_obj_get_y(lbl) + lv_obj_get_height(lbl) / 2
+                                  - s_h / 2);
+        }
+#else
         if (answer == ANSWER_READ) {
             const answer_layout_t *l = &s_answers[answer];
             lv_point_t size;
@@ -6449,10 +9749,18 @@ static void update_status(muse_mode_t mode, float now)
                              l->w / l->scale, LV_TEXT_FLAG_NONE);
             int height = size.y < l->h / l->scale ? size.y : l->h / l->scale;
             if (height < 1) height = 1;
+#if CONFIG_MUSE_PLUSH175
+            height += 14;   /* the caption backdrop's vertical padding */
+#endif
             lv_obj_set_height(lbl, height);
             lv_obj_set_style_transform_pivot_y(lbl, height / 2, 0);
+#if CONFIG_MUSE_PLUSH175
+            lv_obj_align(lbl, LV_ALIGN_CENTER, 0, l->top + l->h / 2 + 18);   /* below the chest */
+#else
             lv_obj_align(lbl, LV_ALIGN_CENTER, 0, l->top + l->h / 2);
+#endif
         }
+#endif
 #if CONFIG_MUSE_SMALL_FULL_REPLY
         if (s_full_reply) {
             set_full_font();
@@ -6463,9 +9771,10 @@ static void update_status(muse_mode_t mode, float now)
             move_muse(s_canvas_px, s_muse_up ? LONG_MUSE_TOP + s_canvas_px / 2 - s_h / 2 : s_big_y);
         }
         /* The home shows captions in its state line (muse_home.c). */
-        /* 1.03: card up = caption suppressed (same push text, one showing). */
+        /* 1.03 / 1.0.21: card up = caption suppressed (same push text, one showing);
+         * the system's full-screen image push suppresses it the same way. */
         lv_obj_set_flag(lbl, LV_OBJ_FLAG_HIDDEN,
-                        !shown[0] || notify_card_active() || (s_home && lbl == s_caption_lbl));
+                        !shown[0] || card_up || (s_home && lbl == s_caption_lbl));
         if (s_reply_lbl) {
             lv_obj_add_flag(answer >= 0 ? s_caption_lbl : s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
         }
@@ -6478,6 +9787,29 @@ static void update_status(muse_mode_t mode, float now)
         apply_text_size();
         set_full_reply(s_caption_shown && (mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING));
     }
+#endif
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.12 (ning): normally nothing over the character -- with
+     * no caption text, neither capsule (text or black backdrop)
+     * stays up, call end included. Flag checks only, no redraw
+     * when already hidden. */
+    if (!shown[0]) {
+        if (s_caption_lbl && !lv_obj_has_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN))
+            lv_obj_add_flag(s_caption_lbl, LV_OBJ_FLAG_HIDDEN);
+        if (s_reply_lbl && !lv_obj_has_flag(s_reply_lbl, LV_OBJ_FLAG_HIDDEN))
+            lv_obj_add_flag(s_reply_lbl, LV_OBJ_FLAG_HIDDEN);
+    }
+#endif
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.22: the pill takes the date row only while there is a real
+     * working/activity word on the state row to protect: the label is visible
+     * and shows something other than the short idle word. Speaking / thinking
+     * / listening have an EMPTY state word (MODE_NAMES) and the reply page
+     * hides the label — in both cases the date must stay, pill stays on the
+     * state row (y=172). */
+    s_state_busy = s_state_lbl && !lv_obj_has_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN) &&
+                   (presence >= MUSE_PRESENCE_BUSY ||
+                    (name && name[0] && strcmp(name, s_idle_name) != 0));
 #endif
     update_power(now);
 }
@@ -6723,6 +10055,10 @@ static void frame_tick_body(void)
     notify_sync();
 #endif
     face_bg_sync();
+#if CONFIG_MUSE_PLUSH175
+    face_bg_dirty_sync();   /* a fresh plush frame: repaint its region */
+    plush_clock_sync();     /* home time/date, once a minute */
+#endif
     volume_hint_sync();
     s_avatar_up = false;   /* until this frame gets to drawing Muse */
     float mode_t;
@@ -6864,28 +10200,14 @@ static void frame_tick_body(void)
         return;
     }
     s_avatar_up = true;
-#if CONFIG_MUSE_ROTATE175
-    /* v42: the shake-dizzy envelope (0..1) for the avatar renderer,
-     * which draws the whole character dizzy (spiral eyes in place of
-     * the bead eyes, swaying body, flailing arms, orbiting stars).
-     * Eases in over ~0.22 s and out over ~0.45 s; talking or
-     * listening takes the face back at once. */
-    {
-        float dt = s_dizzy_env_t > 0 ? now - s_dizzy_env_t : 0;
-        if (dt < 0) dt = 0;
-        if (dt > 0.1f) dt = 0.1f;
-        s_dizzy_env_t = now;
-        bool dizzy = muse_rotate175_dizzy() && s_face_active &&
-                     (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_THINKING);
-        float target = dizzy ? 1.0f : 0.0f;
-        float step = dt / (target > s_dizzy_env ? 0.22f : 0.45f);
-        if (s_dizzy_env < target) {
-            s_dizzy_env += step;
-            if (s_dizzy_env > target) s_dizzy_env = target;
-        } else if (s_dizzy_env > target) {
-            s_dizzy_env -= step;
-            if (s_dizzy_env < target) s_dizzy_env = target;
-        }
+    float pose_dizzy = 0.0f, pose_sleepy = 0.0f, pose_waking = 0.0f;
+    float pose_tickle = 0.0f, pose_pant = 0.0f;
+#if CONFIG_MUSE_BAMBU175
+    expr_pose_feed(mode, &pose_dizzy, &pose_sleepy, &pose_waking,
+                   &pose_tickle, &pose_pant);
+#elif CONFIG_MUSE_ROTATE175
+    if (s_face_active && (mode == MUSE_MODE_IDLE || mode == MUSE_MODE_THINKING)) {
+        pose_dizzy = muse_rotate175_dizzy_progress();
     }
 #endif
     muse_pose_t pose = {
@@ -6896,9 +10218,11 @@ static void frame_tick_body(void)
         .level = s_level,
         .happy = muse_state_happiness(),
         .working = muse_voice_call_view() == MUSE_VOICE_VIEW_WORKING ? 1.0f : 0,
-#if CONFIG_MUSE_ROTATE175
-        .dizzy = s_dizzy_env,
-#endif
+        .dizzy = pose_dizzy,
+        .sleepy = pose_sleepy,
+        .waking = pose_waking,
+        .tickle = pose_tickle,
+        .pant = pose_pant,
     };
     bool render_builtin = true;
 #if CONFIG_MUSE_PIXEL_AVATAR
@@ -6989,6 +10313,9 @@ static void frame_tick_body(void)
      * full redraw (settings_overlay_hidden) repaints it whole. */
     if (s_settings_open || s_settings_closing) render_builtin = false;
 #endif
+#if CONFIG_MUSE_PLUSH175
+    render_builtin = false;   /* 1.0.2: pixel theme deleted, never rendered */
+#endif
     if (render_builtin && (!muse_board->epaper || mode != s_last_epaper_pose)) {
         muse_pixel_render(&pose);
         invalidate_muse();
@@ -7015,6 +10342,10 @@ static void mode_watch(lv_timer_t *timer)
     }
     mic_ring_sync();
     turn_dot_sync();   /* within a refresh of the change, like the ring */
+#if CONFIG_MUSE_PLUSH175
+    plush_status_layout_sync();   /* 1.0.7: row yields to ring/dot */
+    plush_wave_sync();           /* 1.0.10: call waveform inside the ring */
+#endif
 #if CONFIG_MUSE_ROTATE175
 #if CONFIG_MUSE_BAMBU175
     if (!s_settings_sliding)   /* icons frozen with the layer; phi still sampled at fill */
@@ -7025,7 +10356,14 @@ static void mode_watch(lv_timer_t *timer)
 
 static void frame_tick(lv_timer_t *timer)
 {
-    (void)timer;
+    /* WB wb2 power: the 40 ms frame tick kept LVGL waking 25x/s while the
+     * screen-off clock was lit; the clock only needs ~4 updates/s. */
+#if CONFIG_MUSE_BAMBU175
+    lv_timer_set_period(timer, (muse_state_asleep() && muse_ui_clock175_showing()) ? 250
+                                                                                   : muse_board->frame_ms);
+#else
+    lv_timer_set_period(timer, muse_board->frame_ms);
+#endif
     /* 1.17 frame budget log: UI tick cost avg/max every 5 s, with
      * settings state and free PSRAM, so smoothness claims are
      * measured on hardware (present gear/dropped-mid ride the
@@ -7106,6 +10444,9 @@ esp_err_t muse_ui_start(void)
 
     muse_mic_ring_init(s_w, s_h, muse_board->round, muse_board->corner_px);
     muse_turn_dot_init(s_w, s_h, muse_board->round, muse_board->corner_px);
+#if CONFIG_MUSE_PLUSH175
+    muse_turn_dot_set_cy(32.0f);   /* 1.0.13 (ning): centred on the status row (y20+24/2), not above it */
+#endif
     muse_turn_dot_set_static(muse_board->epaper);
     s_avatar_std = muse_turn_dot_avatar_ok(muse_pixel_accent(MUSE_MODE_THINKING), muse_pixel_accent(MUSE_MODE_SPEAKING));
     if (!s_avatar_std) {
@@ -7154,6 +10495,9 @@ esp_err_t muse_ui_start(void)
     muse_rotate175_init();   /* v41: rotation + dizzy sampling timer */
 #endif
     s_frame_timer = lv_timer_create(frame_tick, muse_board->frame_ms, NULL);
+#if CONFIG_MUSE_PLUSH175
+    lv_timer_create(face_bg_tick_cb, 8, NULL);
+#endif
     lv_timer_create(mode_watch, MODE_WATCH_MS, NULL);
     muse_perf_start(disp, s_indev);
 #if CONFIG_MUSE_MIRROR
@@ -7372,6 +10716,10 @@ bool muse_ui_image_draw(int x, int y, int w, int h, const uint16_t *pixels)
     }
 #endif
     if (wake) {
+#if CONFIG_MUSE_BAMBU175
+        if (muse_state_asleep())  /* 1.29: attention image, no waking stretch */
+            atomic_store(&s_push_wake_until_us, esp_timer_get_time() + 2000000LL);
+#endif
         /* Now, not when it's shown: asleep, the display may be paused (muse_input.c). */
         muse_state_set_asleep(false);
         atomic_store(&s_image_hide_ms, 0);   /* a new image: an earlier one's timed hide isn't its own */
@@ -7483,21 +10831,26 @@ bool muse_ui_notify_show(const char *title, const char *message, int duration_s)
         xSemaphoreGive(s_image_mutex);
         return false;
     }
-    s_notify_expire_us = duration_s > 0
-        ? esp_timer_get_time() + (int64_t)duration_s * 1000000LL
-        : 0;
+    wb_card_add(s_notify_title_buf, s_notify_msg_buf, false);   /* WB stack: one card per push */
+    int64_t now_us = esp_timer_get_time();
+    s_notify_expire_us = muse_notify_expire_us(now_us, duration_s);
     s_notify_pending_show = true;
     s_notify_pending_hide = false;
+    s_notify_replay = false;   /* a fresh push is not an unread replay */
+#if CONFIG_MUSE_BAMBU175
+    if (muse_state_asleep())  /* 1.29: push wake (night included), no stretch */
+        atomic_store(&s_push_wake_until_us, esp_timer_get_time() + 2000000LL);
+#endif
     muse_state_set_asleep(false);
     muse_state_poke();
 #if CONFIG_MUSE_BAMBU175
     /* v35 proactive push: light the screen and chirp every 2.5 s for
      * as long as the card is up (ning: sound matches display), until
      * ning taps the card (on_notify_clicked) or it expires; quiet
-     * while it is read aloud or a call is on (alert_task). A card
-     * with no expiry (duration_s 0) chirps until tapped, bounded by
-     * the alert's 10 min cap. */
-    alert_start_until(s_notify_expire_us ? s_notify_expire_us : INT64_MAX);
+     * while it is read aloud or a call is on (alert_task). 1.31: an
+     * Always card (duration_s 0) never expires but chirps 60 s at
+     * most, then stays up in silence until tapped. */
+    alert_start_until(muse_notify_chirp_until_us(now_us, duration_s));
 #endif
     xSemaphoreGive(s_image_mutex);
     return true;

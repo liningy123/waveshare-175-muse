@@ -427,7 +427,7 @@ static void worker(void *arg)
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
         if (muse_ui_clock175_release_request()) {
             int waited_ms = 0;
-            while (!muse_ui_clock175_release_done() && waited_ms < 300) {
+            while (!muse_ui_clock175_release_done() && waited_ms < 800) {
                 vTaskDelay(pdMS_TO_TICKS(5));
                 waited_ms += 5;
             }
@@ -439,6 +439,15 @@ static void worker(void *arg)
         }
 #endif
         bool ok = engine_create(&ring_bytes, long_text);
+        if (!ok) { /* 1.25: one delayed retry after background release */
+            ESP_LOGW(TAG, "1.25 TTS retry after 800ms");
+            vTaskDelay(pdMS_TO_TICKS(800));
+#if CONFIG_MUSE_BAMBU175
+            muse_ui_clock175_release_request();
+            vTaskDelay(pdMS_TO_TICKS(200));
+#endif
+            ok = engine_create(&ring_bytes, long_text);
+        }
         if (ok && long_text) {
             ESP_LOGI(TAG, "1.08 long reply (%u bytes): ring %u B, prebuffer %u B, worker prio %u",
                      (unsigned)strlen(s_text), (unsigned)ring_bytes,

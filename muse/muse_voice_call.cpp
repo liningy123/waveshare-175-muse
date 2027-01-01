@@ -73,18 +73,52 @@
 #endif
 
 #include "muse_chat_priv.h"
+extern "C" {
+#include "muse_ui.h"   /* 1.0.2: foreground release before call alloc */
+}
 #include "muse_voice_call.h"
 #include "muse_voice_call_core.h"
 #include "muse_voice_call_priv.h"
 
 static const char *TAG = "muse_call";
 
+#if CONFIG_MUSE_PLUSH175
+/* 1.0.5: 1.0.4 hardware test -- after a call, local TTS stayed
+ * silent. Root cause: the call buffers are allocated once and
+ * retained for reuse (see muse_voice_call_init), 754,692 B of
+ * PSRAM, leaving free 189,700 B / largest block 163,840 B, but
+ * LingTTS needs 177,624 B + a 48,000 B ring + 32,768 B margin
+ * = 258,392 B -- short by ~69 KB of free (and ~95 KB of largest
+ * block), so its allocation failed. Fix: shrink the three big
+ * audio buffers on this board only (16 kHz PCM16 = 32,000 B/s):
+ *   s_in   6 s -> 4 s    192,000 -> 128,000 B  (saves  64,000)
+ *   s_out  4 s -> 3 s    128,000 ->  96,000 B  (saves  32,000)
+ *   defer+wait 5 s -> 2.5 s each, 160,000 -> 80,000 B each
+ *                                              (saves 160,000)
+ * Total saved 256,000 B (>= the 200 KB target): retained falls
+ * to ~498,692 B, post-call free PSRAM rises to ~445,700 B
+ * (largest ~419,840 B if it coalesces), ~187 KB over LingTTS's
+ * 258,392 B need. Buffers stay allocated/retained, so a second
+ * call reuses them exactly as before. Costs, all on existing
+ * overflow paths: held PTT audio while connecting caps at 4 s
+ * (v_overflow drops the rest of that hold), a reply that can't
+ * play yet caps at 2.5 s per ring (reply_lost past that; the
+ * rx_full backpressure still engages first, OUT_ROOM 50,176 B
+ * < 80,000 B ring), and 3 s of reply sits in s_out. Every use
+ * of these sizes is through the macros / SpacesAvailable, and
+ * the ring code is capacity-agnostic (mod DEFER_SAMPLES), so
+ * nothing else changes. HANDS_FREE_IN_BYTES (2 s) is untouched
+ * and still fits inside s_in. */
+#define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 4)      /* 4 s of held audio while a PTT call connects */
+#define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 5 / 2)      /* 2.5 s of reply waiting for its turn or a release */
+#define CALL_OUT_BYTES (MUSE_VC_MIC_RATE * 2 * 3)     /* 3 s of reply */
+#else
 #define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 6)      /* 6 s of held audio while a PTT call connects */
-#define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 2) /* 2 s of mic backlog in a hands-free call */
 #define DEFER_SAMPLES (MUSE_VC_MIC_RATE * 5)          /* 5 s of reply waiting for its turn or a release */
-#define PTT_TAIL_MS 1000                              /* quiet after held audio that's still the turn */
-
 #define CALL_OUT_BYTES (MUSE_VC_MIC_RATE * 2 * 4)     /* 4 s of reply */
+#endif
+#define HANDS_FREE_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 2) /* 2 s of mic backlog in a hands-free call */
+#define PTT_TAIL_MS 1000                              /* quiet after held audio that's still the turn */
 #define DEC_BYTES (MUSE_VC_LINE_MAX / 4 * 3)          /* one line's audio at 24 kHz */
 #define OUT_SAMPLES (DEC_BYTES / 3 + 2)               /* ... at 16 kHz */
 /* Room for everything one inbound frame can complete: its own body plus a line
@@ -1534,6 +1568,12 @@ bool muse_voice_call_init(void)
     if (s_inited) {
         return true;
     }
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.2: the call buffers below are ~0.75 MB of PSRAM; return
+     * foreground residents first (1.0.1: "no memory for calls",
+     * the call never connected). The plush character stays up. */
+    muse_ui_foreground_release_wait(800);
+#endif
     static const muse_vc_limits_t limits = {
         .open_us = 30 * 1000000LL,      /* the ingress waits up to 120 s for a head; we don't */
         .ready_us = 40 * 1000000LL,     /* the server gives up on its backend after 25 s */
@@ -1566,6 +1606,30 @@ bool muse_voice_call_init(void)
     muse_vc_reply_gate_init(s_gate);   /* a press reads it before the first call begins */
     saved_restore(now_us());
     s_inited = true;
+#if CONFIG_MUSE_PLUSH175
+    /* 1.0.3 (1.0.2 report 5.1): these buffers are allocated once,
+     * lazily at the first call, and retained for reuse -- they are
+     * NOT freed at call end, which is why free PSRAM fell ~936 KB
+     * -> ~127 KB after 1.0.2's first call and stayed there (not a
+     * leak: s_in 192 KB + s_out 128 KB + defer/wait 160 KB each +
+     * line/caption/dec 32 KB each + pcm ~16 KB ~= 754 KB; 1.0.5
+     * shrinks s_in/s_out/defer/wait on this board, ~499 KB
+     * retained -- see the size macros at the top). The
+     * voice/session tasks read and write them across call
+     * boundaries, so freeing them safely needs a quiesce handshake
+     * this version does not attempt; 1.0.3's smaller plush frame
+     * returns another 78,912 B. Log the retained total and what is
+     * left so the post-call state is provable from serial, and
+     * acceptance re-tests local TTS + a second call after a call. */
+    ESP_LOGI(TAG, "call buffers retained for reuse: ~%u bytes PSRAM, "
+                  "free %u largest %u (not freed at call end)",
+             (unsigned)(CALL_IN_BYTES + CALL_OUT_BYTES +
+                        2 * DEFER_SAMPLES * sizeof(int16_t) +
+                        3 * MUSE_VC_LINE_MAX +
+                        OUT_SAMPLES * sizeof(int16_t)),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+#endif
     return true;
 }
 
@@ -1884,7 +1948,7 @@ extern "C" bool muse_voice_call_quit(int wait_ms)
 
 extern "C" bool muse_voice_call_ready(void)
 {
-    return s_inited && muse_hatch_ready();
+    return muse_hatch_ready(); /* 1.25 lazy: init on first start */
 }
 
 extern "C" void muse_voice_call_start(void)
@@ -1892,7 +1956,7 @@ extern "C" void muse_voice_call_start(void)
 #if CONFIG_MUSE_APP_VIEW
     muse_app_view_preempt(MUSE_APP_STOP_CALL);
 #endif
-    if (!s_inited) {
+    if (!s_inited && !muse_voice_call_init()) {
         return;
     }
     v_call = true;
@@ -1909,7 +1973,7 @@ extern "C" void muse_voice_call_start_ptt(void)
 #if CONFIG_MUSE_APP_VIEW
     muse_app_view_preempt(MUSE_APP_STOP_CALL);
 #endif
-    if (!s_inited) {
+    if (!s_inited && !muse_voice_call_init()) {
         return;
     }
     v_call = v_ptt = v_talking = true;
